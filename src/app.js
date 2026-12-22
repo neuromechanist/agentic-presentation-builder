@@ -18,6 +18,7 @@ import {
   getFitSeverity,
   toIssueKey,
 } from "./utils/fit-guidance.js";
+import { createSlideOverview } from "./utils/slide-overview.js";
 
 // Get presentation path from URL parameter or fall back to the local deck launcher
 const params = new URLSearchParams(window.location.search);
@@ -37,6 +38,8 @@ let latestPresentationAudit = null;
 let presentationModeEnabled = getInitialPresentationMode();
 let warningsVisible = getInitialWarningsVisibility();
 let revealInstance = null;
+let slideOverviewInstance = null;
+let escapeAndOverviewShortcutsBound = false;
 let presentationSyncChannel = null;
 let presenterSlides = [];
 let latestPresenterState = { indexh: 0, indexv: 0, indexf: -1 };
@@ -48,6 +51,7 @@ let launcherPreservedState = { activeTab: "folder", pastedText: "" };
 window.__presentationValidation = null;
 window.__presentationAudit = null;
 window.__presentationAgentReport = null;
+window.__presentationOverview = null;
 window.__presentationExport = {
   dimensions: null,
   format: exportMode,
@@ -109,11 +113,15 @@ async function loadAndRenderPresentation(
       return;
     }
 
-    const styleEl = document.createElement("style");
+    let styleEl = document.getElementById("apb-theme-style");
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = "apb-theme-style";
+      document.head.appendChild(styleEl);
+    }
     styleEl.textContent = built.themeCSS;
-    document.head.appendChild(styleEl);
 
-    const slidesContainer = document.querySelector(".reveal .slides");
+    const slidesContainer = getPrimarySlidesContainer();
     slidesContainer.innerHTML = built.slidesHTML;
 
     await hydrateRenderedImages(slidesContainer);
@@ -147,7 +155,7 @@ async function loadAndRenderPresentation(
       margin: 0.04,
       minScale: 0.3,
       maxScale: 1.5,
-      overview: !isExportMode,
+      overview: false,
       fragments: !isExportMode,
       pdfSeparateFragments: false,
     });
@@ -159,12 +167,38 @@ async function loadAndRenderPresentation(
     await highlightCodeIfNeeded(slidesContainer);
 
     if (isExportMode) {
+      slideOverviewInstance?.destroy?.();
+      slideOverviewInstance = null;
+      window.__presentationOverview = null;
       await prepareExportRendering(Reveal, slidesContainer, built);
     } else {
       createShortcutsHelp();
 
       const auditControls = createLayoutAuditControls();
       createSettingsControls(auditControls);
+
+      if (presentationRole !== "audience" && presentationRole !== "presenter") {
+        slideOverviewInstance?.destroy?.();
+        slideOverviewInstance = createSlideOverview({
+          reveal: Reveal,
+          slidesContainer,
+          dimensions: built.dimensions,
+          slidesData: resolvedPresentationData?.presentation?.slides || [],
+        });
+        window.__presentationOverview = {
+          open: () => slideOverviewInstance.open(),
+          close: () => slideOverviewInstance.close(),
+          toggle: () => slideOverviewInstance.toggle(),
+          isOpen: () => slideOverviewInstance.isOpen(),
+        };
+      } else {
+        slideOverviewInstance?.destroy?.();
+        slideOverviewInstance = null;
+        window.__presentationOverview = null;
+      }
+
+      bindGlobalEscapeAndOverviewShortcuts();
+
       applyPresentationMode(presentationModeEnabled, auditControls, {
         persist: false,
       });
@@ -174,9 +208,10 @@ async function loadAndRenderPresentation(
       const scheduleLayoutAudit = createLayoutAuditScheduler(
         Reveal,
         auditControls,
+        slidesContainer,
       );
 
-      bindLayoutAuditEvents(Reveal, scheduleLayoutAudit);
+      bindLayoutAuditEvents(Reveal, scheduleLayoutAudit, slidesContainer);
       setupPresentationSync(Reveal);
       scheduleLayoutAudit();
     }
@@ -214,9 +249,15 @@ async function loadPresentationFromUrl(path) {
 
 function renderLocalDeckLauncher(errorMessage = "") {
   presentationSourceKind = "launcher";
+  slideOverviewInstance?.destroy?.();
+  slideOverviewInstance = null;
+  window.__presentationOverview = null;
   document.title = "Open Local Presentation";
   document.body.classList.remove("audience-screen");
-  document.querySelector(".reveal .slides").innerHTML = "";
+  const slidesContainer = getPrimarySlidesContainer();
+  if (slidesContainer) {
+    slidesContainer.innerHTML = "";
+  }
   document.getElementById("loading").style.display = "flex";
   const { activeTab, pastedText } = launcherPreservedState;
   const tabActive = (key) => (activeTab === key ? " active" : "");
@@ -284,7 +325,9 @@ function renderLocalDeckLauncher(errorMessage = "") {
     tab.classList.add("active");
     tab.setAttribute("aria-selected", "true");
     tab.focus();
-    const panel = document.querySelector(`.deck-launcher-panel[data-panel="${tab.dataset.tab}"]`);
+    const panel = document.querySelector(
+      `.deck-launcher-panel[data-panel="${tab.dataset.tab}"]`,
+    );
     panel?.classList.add("active");
     panel?.removeAttribute("hidden");
     launcherPreservedState.activeTab = tab.dataset.tab;
@@ -293,7 +336,8 @@ function renderLocalDeckLauncher(errorMessage = "") {
     tab.addEventListener("click", () => activateTab(tab));
     tab.addEventListener("keydown", (e) => {
       if (e.key === "ArrowRight") activateTab(tabs[(idx + 1) % tabs.length]);
-      else if (e.key === "ArrowLeft") activateTab(tabs[(idx - 1 + tabs.length) % tabs.length]);
+      else if (e.key === "ArrowLeft")
+        activateTab(tabs[(idx - 1 + tabs.length) % tabs.length]);
       else if (e.key === "Home") activateTab(tabs[0]);
       else if (e.key === "End") activateTab(tabs[tabs.length - 1]);
     });
@@ -338,11 +382,9 @@ function renderLocalDeckLauncher(errorMessage = "") {
       await handleLocalDeckFiles(files);
     });
 
-  document
-    .getElementById("upload-json-btn")
-    ?.addEventListener("click", () => {
-      document.getElementById("json-file-input")?.click();
-    });
+  document.getElementById("upload-json-btn")?.addEventListener("click", () => {
+    document.getElementById("json-file-input")?.click();
+  });
 
   document
     .getElementById("json-file-input")
@@ -357,7 +399,11 @@ function renderLocalDeckLauncher(errorMessage = "") {
         );
         return;
       }
-      if (!/\.json$/i.test(file.name) && file.type && !/json/i.test(file.type)) {
+      if (
+        !/\.json$/i.test(file.name) &&
+        file.type &&
+        !/json/i.test(file.type)
+      ) {
         renderLocalDeckLauncher(`Expected a .json file; got "${file.name}".`);
         return;
       }
@@ -367,10 +413,16 @@ function renderLocalDeckLauncher(errorMessage = "") {
         text = await file.text();
       } catch (error) {
         console.error("File read failed:", error);
-        renderLocalDeckLauncher(`Could not read ${file.name}: ${error.message}`);
+        renderLocalDeckLauncher(
+          `Could not read ${file.name}: ${error.message}`,
+        );
         return;
       }
-      await presentFromJsonText(text, `upload:${file.name}`, `Invalid JSON in ${file.name}`);
+      await presentFromJsonText(
+        text,
+        `upload:${file.name}`,
+        `Invalid JSON in ${file.name}`,
+      );
     });
 
   document
@@ -394,7 +446,12 @@ async function presentFromJsonText(text, sourcePath, parseErrorPrefix) {
     renderLocalDeckLauncher(`${parseErrorPrefix}: ${error.message}`);
     return;
   }
-  if (!data || typeof data !== "object" || Array.isArray(data) || !data.presentation) {
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    !data.presentation
+  ) {
     renderLocalDeckLauncher(
       'JSON must be an object with a "presentation" field (with metadata and slides).',
     );
@@ -519,10 +576,155 @@ function revokeLocalDeckObjectUrls() {
 }
 
 /**
+ * Return the primary Reveal.js slides container, excluding any overview thumbnail clones.
+ */
+function getPrimarySlidesContainer() {
+  return document.querySelector("body > .reveal .slides");
+}
+
+/**
+ * Determine whether a keyboard event originated inside an editable field.
+ */
+function isEditableEventTarget(target) {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+
+  const element = target.nodeType === 1 ? target : target.parentElement || null;
+  if (!element) {
+    return false;
+  }
+
+  if (element.isContentEditable) {
+    return true;
+  }
+
+  if (element.closest?.("input, textarea, select")) {
+    return true;
+  }
+
+  const editableAncestor = element.closest?.("[contenteditable]");
+  if (editableAncestor) {
+    return editableAncestor.getAttribute("contenteditable") !== "false";
+  }
+
+  return false;
+}
+
+/**
+ * Bind a single capture-phase keyboard handler for Escape modal/pause/overview
+ * precedence and the `O` slide overview toggle.
+ */
+function bindGlobalEscapeAndOverviewShortcuts() {
+  if (escapeAndOverviewShortcutsBound) {
+    return;
+  }
+
+  escapeAndOverviewShortcutsBound = true;
+
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (
+        isEditableEventTarget(event.target) ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.altKey
+      ) {
+        return;
+      }
+
+      if (event.key === "Escape") {
+        const auditOverlay = document.getElementById("layout-audit-overlay");
+        if (auditOverlay?.classList.contains("visible")) {
+          auditOverlay.classList.remove("visible");
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        const shortcutsOverlay = document.getElementById("shortcuts-overlay");
+        if (shortcutsOverlay?.classList.contains("visible")) {
+          shortcutsOverlay.classList.remove("visible");
+          document.getElementById("shortcuts-btn")?.classList.remove("active");
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        const settingsPanel = document.getElementById("settings-panel");
+        if (settingsPanel?.classList.contains("visible")) {
+          settingsPanel.classList.remove("visible");
+          document.getElementById("settings-btn")?.classList.remove("active");
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (revealInstance?.isPaused?.()) {
+          revealInstance.togglePause(false);
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (
+          !isExportMode &&
+          presentationRole !== "audience" &&
+          presentationRole !== "presenter" &&
+          slideOverviewInstance
+        ) {
+          slideOverviewInstance.toggle();
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+
+      if (event.key.toLowerCase() === "o") {
+        if (
+          isExportMode ||
+          presentationRole === "audience" ||
+          presentationRole === "presenter" ||
+          !slideOverviewInstance
+        ) {
+          return;
+        }
+
+        if (
+          !slideOverviewInstance.isOpen() &&
+          (revealInstance?.isPaused?.() ||
+            document
+              .getElementById("layout-audit-overlay")
+              ?.classList.contains("visible") ||
+            document
+              .getElementById("shortcuts-overlay")
+              ?.classList.contains("visible") ||
+            document
+              .getElementById("settings-panel")
+              ?.classList.contains("visible"))
+        ) {
+          return;
+        }
+
+        slideOverviewInstance.toggle();
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
+}
+
+/**
  * Normalize Mermaid SVG output so large diagrams scale predictably inside slides.
  */
-function normalizeMermaidDiagrams() {
-  document.querySelectorAll(".mermaid svg").forEach((svg) => {
+function normalizeMermaidDiagrams(root = getPrimarySlidesContainer()) {
+  if (!root) {
+    return;
+  }
+
+  root.querySelectorAll(".mermaid svg").forEach((svg) => {
     const width = Number.parseFloat(svg.getAttribute("width"));
     const height = Number.parseFloat(svg.getAttribute("height"));
 
@@ -615,10 +817,10 @@ async function initializeMermaidIfNeeded(root) {
   });
 
   await mermaid.run({
-    querySelector: ".mermaid",
+    nodes: Array.from(root.querySelectorAll(".mermaid")),
   });
 
-  normalizeMermaidDiagrams();
+  normalizeMermaidDiagrams(root);
 }
 
 async function highlightCodeIfNeeded(root) {
@@ -870,7 +1072,7 @@ function createShortcutsHelp() {
     },
     { key: "O", description: "Slide overview" },
     { key: "F", description: "Fullscreen" },
-    { key: "Esc", description: "Exit overview / pause" },
+    { key: "Esc", description: "Toggle slide overview / close overlay" },
     { key: "\u2190 \u2192", description: "Navigate slides" },
     { key: "Home", description: "First slide" },
     { key: "End", description: "Last slide" },
@@ -931,6 +1133,10 @@ function createShortcutsHelp() {
   document.addEventListener(
     "keydown",
     (event) => {
+      if (isEditableEventTarget(event.target)) {
+        return;
+      }
+
       if (
         event.key === "?" &&
         !event.ctrlKey &&
@@ -940,11 +1146,6 @@ function createShortcutsHelp() {
         event.preventDefault();
         event.stopPropagation();
         toggle();
-      } else if (
-        event.key === "Escape" &&
-        overlay.classList.contains("visible")
-      ) {
-        hide();
       }
     },
     true,
@@ -1065,6 +1266,10 @@ function createSettingsControls(auditControls) {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (isEditableEventTarget(event.target)) {
+      return;
+    }
+
     if (
       event.key.toLowerCase() === "p" &&
       !event.ctrlKey &&
@@ -1093,8 +1298,6 @@ function createSettingsControls(auditControls) {
       panel.classList.toggle("visible");
       button.classList.toggle("active", panel.classList.contains("visible"));
       syncSettingsControls();
-    } else if (event.key === "Escape" && panel.classList.contains("visible")) {
-      closeSettings();
     }
   });
 
@@ -1609,7 +1812,10 @@ function getNextPresenterState(currentState, nextAction, nextSlide) {
   return currentState;
 }
 
-function syncPresenterNextPreview(nextState = latestPresenterNextState, attempt = 0) {
+function syncPresenterNextPreview(
+  nextState = latestPresenterNextState,
+  attempt = 0,
+) {
   const iframe = document.querySelector("[data-presenter-next-preview]");
   const targetState = nextState || latestPresenterNextState;
   const previewReveal = iframe?.contentWindow?.Reveal;
@@ -1786,19 +1992,17 @@ function createLayoutAuditControls() {
     }
   });
 
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && overlay.classList.contains("visible")) {
-      overlay.classList.remove("visible");
-    }
-  });
-
   return { button, overlay, summary, list };
 }
 
 /**
  * Schedule layout audit work into a single animation frame.
  */
-function createLayoutAuditScheduler(revealInstance, controls) {
+function createLayoutAuditScheduler(
+  revealInstance,
+  controls,
+  slidesContainer = getPrimarySlidesContainer(),
+) {
   let frame = null;
 
   return function scheduleLayoutAudit() {
@@ -1808,10 +2012,13 @@ function createLayoutAuditScheduler(revealInstance, controls) {
 
     frame = requestAnimationFrame(() => {
       frame = null;
-      updateResponsiveMediaLayout();
+      if (document.body.dataset.overviewOpen === "true") {
+        return;
+      }
+      updateResponsiveMediaLayout(slidesContainer);
       revealInstance.layout();
-      updateResponsiveMediaLayout();
-      updateLayoutAudit(controls);
+      updateResponsiveMediaLayout(slidesContainer);
+      updateLayoutAudit(controls, slidesContainer);
     });
   };
 }
@@ -1819,14 +2026,19 @@ function createLayoutAuditScheduler(revealInstance, controls) {
 /**
  * Re-run layout checks when Reveal state or media changes.
  */
-function bindLayoutAuditEvents(revealInstance, scheduleLayoutAudit) {
+function bindLayoutAuditEvents(
+  revealInstance,
+  scheduleLayoutAudit,
+  slidesContainer = getPrimarySlidesContainer(),
+) {
   revealInstance.on("ready", scheduleLayoutAudit);
   revealInstance.on("slidechanged", scheduleLayoutAudit);
-  revealInstance.on("overviewshown", scheduleLayoutAudit);
-  revealInstance.on("overviewhidden", scheduleLayoutAudit);
   window.addEventListener("resize", scheduleLayoutAudit);
 
-  document.querySelectorAll("img").forEach((image) => {
+  const revealEl = document.querySelector("body > .reveal");
+  revealEl?.addEventListener("overviewhidden", scheduleLayoutAudit);
+
+  (slidesContainer || document).querySelectorAll("img").forEach((image) => {
     if (!image.complete) {
       image.addEventListener("load", scheduleLayoutAudit, { once: true });
       image.addEventListener("error", scheduleLayoutAudit, { once: true });
@@ -1841,9 +2053,16 @@ function bindLayoutAuditEvents(revealInstance, scheduleLayoutAudit) {
 /**
  * Inspect slides for overflow and dense text blocks.
  */
-function updateLayoutAudit(controls) {
-  const slides = Array.from(
-    document.querySelectorAll(".reveal .slides > section"),
+function updateLayoutAudit(
+  controls,
+  slidesContainer = getPrimarySlidesContainer(),
+) {
+  if (!slidesContainer) {
+    return;
+  }
+
+  const slides = Array.from(slidesContainer.children).filter(
+    (child) => child.tagName && child.tagName.toLowerCase() === "section",
   );
   const allSlideAudits = slides.map((section, index) =>
     inspectSlide(section, index),
@@ -2055,11 +2274,39 @@ function getOverflowTolerance(size) {
   return Math.max(8, Math.round(size * 0.05));
 }
 
-function updateResponsiveMediaLayout() {
-  document
+function isElementLayoutMeasurable(element) {
+  const section = element.closest("section");
+  if (!section) {
+    return false;
+  }
+
+  if (section.hidden || section.style.display === "none") {
+    return false;
+  }
+
+  if (window.getComputedStyle(section).display === "none") {
+    return false;
+  }
+
+  const parent = element.parentElement;
+  if (!parent || parent.clientWidth === 0 || parent.clientHeight === 0) {
+    return false;
+  }
+
+  return true;
+}
+
+function updateResponsiveMediaLayout(
+  slidesContainer = getPrimarySlidesContainer(),
+) {
+  if (document.body.dataset.overviewOpen === "true" || !slidesContainer) {
+    return;
+  }
+
+  slidesContainer
     .querySelectorAll(".image-element")
     .forEach(updateResponsiveImageLayout);
-  document
+  slidesContainer
     .querySelectorAll(".mermaid-element, .code-element, .table-element")
     .forEach(updateResponsiveMediaBudget);
 }
@@ -2068,7 +2315,13 @@ function updateResponsiveImageLayout(figure) {
   const frame = figure.querySelector(".image-frame");
   const img = figure.querySelector("img");
 
-  if (!frame || !img || !img.naturalWidth || !img.naturalHeight) {
+  if (
+    !frame ||
+    !img ||
+    !img.naturalWidth ||
+    !img.naturalHeight ||
+    !isElementLayoutMeasurable(figure)
+  ) {
     return;
   }
 
@@ -2107,9 +2360,14 @@ function updateResponsiveImageLayout(figure) {
 
   img.style.width = `${displayWidth}px`;
   img.style.height = `${displayHeight}px`;
+  figure.dataset.responsiveSized = "true";
 }
 
 function updateResponsiveMediaBudget(element) {
+  if (!isElementLayoutMeasurable(element)) {
+    return;
+  }
+
   const target = element.classList.contains("mermaid-element")
     ? element.querySelector(".mermaid-frame")
     : element.matches(".code-element, .table-element")
@@ -2141,7 +2399,8 @@ function measureAvailableSpace(element) {
     (child) => child !== element,
   );
   const occupiedHeight = siblings.reduce(
-    (sum, child) => sum + child.getBoundingClientRect().height,
+    (sum, child) =>
+      sum + (child.offsetHeight || child.getBoundingClientRect().height),
     0,
   );
 
