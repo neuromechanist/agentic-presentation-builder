@@ -62,7 +62,7 @@
                 },
                 "showNotes": {
                   "type": "boolean",
-                  "description": "Legacy option retained for backward compatibility. Speaker notes are always shown exclusively in Presenter View (press 'S') and never rendered on the public presentation or audience screen.",
+                  "description": "Legacy option retained for backward compatibility. In the browser, speaker notes are displayed only in Presenter View (press 'S' on URL-backed decks, or open ?role=presenter) and are not rendered on the public presentation or audience screen.",
                   "default": false
                 }
               }

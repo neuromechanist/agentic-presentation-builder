@@ -159,6 +159,8 @@ async function loadAndRenderPresentation(
       fragments: !isExportMode,
       pdfSeparateFragments: false,
     });
+    // Override URL query parameters (e.g. ?showNotes=true) that Reveal merges after initOptions.
+    Reveal.configure({ showNotes: false });
     revealInstance = Reveal;
     window.Reveal = Reveal;
 

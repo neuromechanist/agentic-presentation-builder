@@ -285,7 +285,7 @@ body.export-mode .presentation-settings {
   overflow: hidden;
 }
 
-/* Speaker notes are strictly private to Presenter View (?role=presenter). */
+/* Keep speaker notes hidden on public/audience views; !important overrides Reveal's .reveal.show-notes .speaker-notes rule. */
 .reveal aside.notes,
 .reveal .speaker-notes {
   display: none !important;
