@@ -14,6 +14,13 @@ The source of truth is `schema/presentation.schema.json` in the repository root.
 | `controls.slideNumbers` | `boolean` | Slide number visibility |
 | `controls.progress` | `boolean` | Progress bar visibility |
 | `controls.showNotes` | `boolean` | Legacy option retained for backward compatibility; in the browser, speaker notes are displayed only in Presenter View (URL-backed decks via `S` / `?role=presenter`) and not on public/audience screens |
+| `branding.logo.src` | `string` | Required when `branding.logo` is set; image path or URL for the persistent corner logo |
+| `branding.logo.alt` | `string` | Accessible alt text (default `""`) |
+| `branding.logo.position` | `string` | `top-left`, `top-right`, `bottom-left`, or `bottom-right` (default `bottom-left`) |
+| `branding.logo.size` | `string` | Logo width in `%`, `px`, or `rem` (default `"7%"`) |
+| `branding.logo.margin` | `string` | Inset from the nearest edges in `%`, `px`, or `rem` (default `"2%"`) |
+| `branding.logo.opacity` | `number` | Opacity from `0` to `1` (default `1`) |
+| `branding.logo.exclude` | `array` | Slide IDs or layout names where the logo is hidden |
 | `customTheme.colors.*` | `string` | Hex colors only |
 | `customTheme.fonts.*` | `string` | CSS font-family values |
 
@@ -26,6 +33,7 @@ The source of truth is `schema/presentation.schema.json` in the repository root.
 | `layout` | `string` | `single-column`, `two-column`, `title`, `blank` |
 | `background` | `string` | Hex color or image path |
 | `transition` | `string` | `slide`, `fade`, `convex`, `concave`, `zoom` |
+| `duration` | `number` | Optional video export display duration in seconds (minimum `0.5`, overrides `--slide-duration`) |
 | `speakerNotes` | `string` | Presenter notes (displayed in Presenter View; still present in deck JSON, page source, and PPTX exports) |
 | `elements` | `array` | Slide content |
 

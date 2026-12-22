@@ -24,7 +24,8 @@ Common metadata fields:
 - `author`, `description`: optional descriptive metadata
 - `theme`: `default`, `light`, `dark`, `academic`, `minimal`
 - `aspectRatio`: `16:9` or `4:3`
-- `controls.slideNumbers`, `controls.progress`, `controls.showNotes`
+- `controls.slideNumbers`, `controls.progress`, `controls.showNotes` (`showNotes` is a legacy compatibility flag; in the browser, speaker notes are displayed only in Presenter View via `S` on URL-backed decks)
+- `branding.logo`: optional persistent corner logo overlay with `src`, `alt`, `position` (`top-left`, `top-right`, `bottom-left`, `bottom-right`), `size`, `margin`, `opacity`, and `exclude` (slide IDs or layouts)
 - `customTheme.colors` and `customTheme.fonts`
 
 ## Slides
@@ -36,7 +37,8 @@ Each slide can define:
 - `layout`: `single-column`, `two-column`, `title`, or `blank`
 - `background`: hex color or image path
 - `transition`: `slide`, `fade`, `convex`, `concave`, or `zoom`
-- `speakerNotes`: presenter notes
+- `duration`: optional display duration in seconds (minimum `0.5`) for video export, overriding `--slide-duration`
+- `speakerNotes`: presenter notes (displayed only in Presenter View, not on public or audience views)
 - `elements`: slide content
 
 ## Element types

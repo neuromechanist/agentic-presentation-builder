@@ -77,8 +77,13 @@ export function createPresentationRenderer(markdownToHtml) {
    * @returns {string} HTML string
    */
   function renderSlide(slide, index, total, branding = null) {
+    const isDataOrBlobBg =
+      Boolean(slide.background) &&
+      /^(?:blob:|data:image\/)/i.test(slide.background.trim());
     const bgAttr = slide.background
-      ? ` data-background="${escapeHtml(slide.background)}"`
+      ? isDataOrBlobBg
+        ? ` data-background-image="${escapeHtml(slide.background)}"`
+        : ` data-background="${escapeHtml(slide.background)}"`
       : "";
     const transitionAttr =
       slide.transition !== "slide"

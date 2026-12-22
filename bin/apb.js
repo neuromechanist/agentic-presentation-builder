@@ -19,7 +19,7 @@ const USAGE = [
   "Commands:",
   "  validate <deck.json> [--json]              Check a deck against the JSON schema",
   "  present  <deck.json> [--open] [--port N]   Serve the deck on a local presentation server",
-  "  export   <deck.json> [--format ...] [...]  Export the deck (pdf/pptx)",
+  "  export   <deck.json> [--format ...] [...]  Export the deck (pdf/pptx/html/mp4/webm/zip/apb)",
   "  pack     <deck.json> [--output path]       Package the deck and local assets into .apb/.zip",
   "  shoot    <deck.json> [--out dir] [...]     Screenshot every slide at full HD for QC",
   "",

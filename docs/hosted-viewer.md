@@ -51,6 +51,14 @@ This is the fastest way to preview a deck without assets. Works on any device wi
 
 Use the **Examples** tab (or the quick-launch cards below the tabs) to open curated sample decks shipped with the viewer, including demos for code blocks, tables, images, Markdown/LaTeX math, callouts, animations, and themes.
 
+### Edit decks in the browser
+
+Once a deck is open, press **`E`** (or click **Edit**) to open the Companion Deck Editor drawer:
+
+- Update slide layouts, properties, and elements via the **Inspector** tab, or edit validated JSON directly in the **Raw JSON** tab
+- Changes hot-reload into the live deck with undo/redo support
+- Download the updated deck as a canonical **`.json`** file or a portable **`.apb`** package with all bundled assets preserved
+
 ### Open another deck
 
 While viewing any presentation, open **Settings** (or press **`,`**) and click **Open Another Deck** to return to the launcher and release any imported object URLs.
@@ -89,7 +97,8 @@ Copy and paste this into the viewer to verify it works:
 Once a presentation is rendered:
 
 - **Arrow keys** / **Space**: navigate slides
-- **O** / **Escape**: slide overview
+- **O** / **Escape**: responsive slide overview thumbnail grid
+- **E**: companion deck editor drawer
 - **,**: presentation settings (including **Open Another Deck**)
 - **S**: presenter view (URL-backed decks only)
 - **F**: fullscreen

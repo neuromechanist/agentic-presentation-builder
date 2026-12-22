@@ -1661,7 +1661,11 @@ function buildStandaloneRuntimeScript() {
       currentFragmentStep = -1;
     }
     applyFragmentStep(activeSection, currentFragmentStep);
-    applyBackgroundToElement(backdropEl, activeSection.getAttribute("data-background"));
+    applyBackgroundToElement(
+      backdropEl,
+      activeSection.getAttribute("data-background-image") ||
+        activeSection.getAttribute("data-background"),
+    );
     updateControlsAndIndicators();
 
     if (updateHashFlag !== false) {
@@ -1996,7 +2000,11 @@ function buildStandaloneRuntimeScript() {
       var viewport = document.createElement("div");
       viewport.className = "overview-thumb-viewport";
       viewport.style.aspectRatio = slideWidth + " / " + slideHeight;
-      applyBackgroundToElement(viewport, section.getAttribute("data-background"));
+      applyBackgroundToElement(
+        viewport,
+        section.getAttribute("data-background-image") ||
+          section.getAttribute("data-background"),
+      );
 
       var stage = document.createElement("div");
       stage.className = "overview-thumb-stage reveal";
