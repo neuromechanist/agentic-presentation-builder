@@ -12,6 +12,7 @@ const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 import { validatePresentation } from "../validator/index.js";
 import {
   DEFAULT_ASSET_ROUTE,
+  DEFAULT_CANONICAL_PRESENTATION_ROUTE,
   DEFAULT_PRESENTATION_ROUTE,
   buildPresentationUrl,
   getContentType,
@@ -40,14 +41,31 @@ export async function startLocalPresentationServer(options) {
     throw error;
   }
 
-  const { assetFiles, presentationData: rewrittenPresentation } =
-    rewritePresentationAssetPaths(presentationData, resolvedPresentationPath);
+  const {
+    assetFiles,
+    assetUrlByPath,
+    presentationData: rewrittenPresentation,
+  } = rewritePresentationAssetPaths(presentationData, resolvedPresentationPath);
   const presentationJson = JSON.stringify(rewrittenPresentation, null, 2);
+  const canonicalPresentationJson = JSON.stringify(
+    {
+      presentationData,
+      assetUrlByPath,
+    },
+    null,
+    2,
+  );
 
   const server = await createServer({
     root: PACKAGE_ROOT,
     configFile: resolve(PACKAGE_ROOT, "vite.config.js"),
-    plugins: [createLocalPresentationPlugin(presentationJson, assetFiles)],
+    plugins: [
+      createLocalPresentationPlugin(
+        presentationJson,
+        assetFiles,
+        canonicalPresentationJson,
+      ),
+    ],
     server: {
       host,
       open,
@@ -65,6 +83,7 @@ export async function startLocalPresentationServer(options) {
 
   return {
     assetFiles,
+    assetUrlByPath,
     presentationData,
     presentationPath: resolvedPresentationPath,
     presentationUrl,
@@ -73,7 +92,11 @@ export async function startLocalPresentationServer(options) {
   };
 }
 
-export function createLocalPresentationPlugin(presentationJson, assetFiles) {
+export function createLocalPresentationPlugin(
+  presentationJson,
+  assetFiles,
+  canonicalPresentationJson = null,
+) {
   return {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
@@ -83,6 +106,16 @@ export function createLocalPresentationPlugin(presentationJson, assetFiles) {
           res.statusCode = 200;
           res.setHeader("Content-Type", "application/json; charset=utf-8");
           res.end(presentationJson);
+          return;
+        }
+
+        if (
+          canonicalPresentationJson &&
+          url.pathname === DEFAULT_CANONICAL_PRESENTATION_ROUTE
+        ) {
+          res.statusCode = 200;
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.end(canonicalPresentationJson);
           return;
         }
 
