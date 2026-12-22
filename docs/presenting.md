@@ -21,7 +21,7 @@ The `Settings` button controls:
 
 ## Presenter notes
 
-Use `speakerNotes` on each slide. In the browser:
+Use `speakerNotes` on each slide. Speaker notes are strictly private to Presenter View and are never rendered on the main presentation viewport or audience screen, even when `metadata.controls.showNotes` is set to `true` (a legacy option retained only for backward compatibility). In the browser:
 
 - press `S` to open the presenter view
 - or use `Settings` -> `Open Presenter View`

@@ -149,7 +149,7 @@ async function loadAndRenderPresentation(
           : controls.slideNumbers
             ? "c/t"
             : false,
-      showNotes: isExportMode ? false : controls.showNotes,
+      showNotes: false,
       width: built.dimensions.width,
       height: built.dimensions.height,
       margin: 0.04,

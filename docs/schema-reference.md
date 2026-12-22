@@ -13,7 +13,7 @@ The source of truth is `schema/presentation.schema.json` in the repository root.
 | `aspectRatio` | `string` | `16:9` or `4:3` |
 | `controls.slideNumbers` | `boolean` | Slide number visibility |
 | `controls.progress` | `boolean` | Progress bar visibility |
-| `controls.showNotes` | `boolean` | Enables speaker notes support |
+| `controls.showNotes` | `boolean` | Legacy option retained for backward compatibility; speaker notes are always shown exclusively in Presenter View (`S`) and never on public/audience screens |
 | `customTheme.colors.*` | `string` | Hex colors only |
 | `customTheme.fonts.*` | `string` | CSS font-family values |
 
@@ -26,7 +26,7 @@ The source of truth is `schema/presentation.schema.json` in the repository root.
 | `layout` | `string` | `single-column`, `two-column`, `title`, `blank` |
 | `background` | `string` | Hex color or image path |
 | `transition` | `string` | `slide`, `fade`, `convex`, `concave`, `zoom` |
-| `speakerNotes` | `string` | Presenter notes |
+| `speakerNotes` | `string` | Private presenter notes (shown exclusively in Presenter View) |
 | `elements` | `array` | Slide content |
 
 ## Shared element fields

@@ -62,7 +62,7 @@
                 },
                 "showNotes": {
                   "type": "boolean",
-                  "description": "Enable speaker notes view (press 's' during presentation)",
+                  "description": "Legacy option retained for backward compatibility. Speaker notes are always shown exclusively in Presenter View (press 'S') and never rendered on the public presentation or audience screen.",
                   "default": false
                 }
               }
