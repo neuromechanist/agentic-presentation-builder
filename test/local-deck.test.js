@@ -112,3 +112,94 @@ test('rewriteImportedPresentationAssetPaths reports unresolved relative assets',
     }
   ]);
 });
+
+test('createImportedDeckFileCatalog auto mode preserves flat archive paths', () => {
+  const files = [
+    { name: 'presentation.json', relativePath: 'presentation.json' },
+    { name: 'chart.png', relativePath: 'assets/chart.png' }
+  ];
+
+  const catalog = createImportedDeckFileCatalog(files);
+
+  assert.deepEqual(catalog.jsonFiles, ['presentation.json']);
+  assert.ok(catalog.filesByPath.has('presentation.json'));
+  assert.ok(catalog.filesByPath.has('assets/chart.png'));
+  assert.equal(catalog.filesByPath.has('chart.png'), false);
+});
+
+test('createImportedDeckFileCatalog auto mode strips a single wrapper folder', () => {
+  const files = [
+    { name: 'presentation.json', relativePath: 'my-talk/presentation.json' },
+    { name: 'chart.png', relativePath: 'my-talk/assets/chart.png' }
+  ];
+
+  const catalog = createImportedDeckFileCatalog(files);
+
+  assert.deepEqual(catalog.jsonFiles, ['presentation.json']);
+  assert.ok(catalog.filesByPath.has('assets/chart.png'));
+  assert.equal(catalog.filesByPath.has('my-talk/assets/chart.png'), false);
+});
+
+test('createImportedDeckFileCatalog auto mode keeps sibling top-level folders intact', () => {
+  const files = [
+    { name: 'demo.json', relativePath: 'deck-a/demo.json' },
+    { name: 'chart.png', relativePath: 'deck-b/chart.png' }
+  ];
+
+  const catalog = createImportedDeckFileCatalog(files);
+
+  assert.deepEqual(catalog.jsonFiles, ['deck-a/demo.json']);
+  assert.ok(catalog.filesByPath.has('deck-b/chart.png'));
+});
+
+test('createImportedDeckFileCatalog honors explicit stripRootFolder false and true', () => {
+  const wrapperFiles = [
+    { name: 'demo.json', webkitRelativePath: 'deck/demo.json' },
+    { name: 'chart.png', webkitRelativePath: 'deck/images/chart.png' }
+  ];
+
+  const kept = createImportedDeckFileCatalog(wrapperFiles, { stripRootFolder: false });
+  assert.deepEqual(kept.jsonFiles, ['deck/demo.json']);
+  assert.ok(kept.filesByPath.has('deck/images/chart.png'));
+
+  const mixedFiles = [
+    { name: 'root.json', relativePath: 'root.json' },
+    { name: 'chart.png', relativePath: 'assets/chart.png' }
+  ];
+  const forcedStrip = createImportedDeckFileCatalog(mixedFiles, { stripRootFolder: true });
+  assert.ok(forcedStrip.filesByPath.has('root.json'));
+  assert.ok(forcedStrip.filesByPath.has('chart.png'));
+  assert.equal(forcedStrip.filesByPath.has('assets/chart.png'), false);
+});
+
+test('rewriteImportedPresentationAssetPaths resolves branding logo asset', () => {
+  const presentation = {
+    presentation: {
+      metadata: {
+        title: 'Branded Deck',
+        theme: 'default',
+        branding: {
+          logo: {
+            src: './assets/logo.png',
+            alt: 'Lab logo'
+          }
+        }
+      },
+      slides: []
+    }
+  };
+
+  const result = rewriteImportedPresentationAssetPaths(presentation, {
+    createObjectUrl(file) {
+      return `blob:${file.name}`;
+    },
+    filesByPath: new Map([['assets/logo.png', { name: 'logo.png' }]]),
+    jsonRelativePath: 'presentation.json'
+  });
+
+  assert.equal(
+    result.presentationData.presentation.metadata.branding.logo.src,
+    'blob:logo.png'
+  );
+  assert.equal(result.unresolvedAssets.length, 0);
+});

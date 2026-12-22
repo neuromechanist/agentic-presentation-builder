@@ -13,6 +13,7 @@
     "preview": "vite preview",
     "present": "node scripts/present.js",
     "export": "node scripts/export.js",
+    "pack:deck": "node scripts/pack.js",
     "shoot": "node scripts/shoot.js",
     "docs:serve": "uvx --with-requirements docs/requirements.txt mkdocs serve",
     "docs:build": "uvx --with-requirements docs/requirements.txt mkdocs build --strict",
