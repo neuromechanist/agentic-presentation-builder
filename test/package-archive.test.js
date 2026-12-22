@@ -13,9 +13,15 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import JSZip from "jszip";
-import { createDeckArchiveBuffer } from "../src/utils/deck-archive.js";
+import {
+  DEFAULT_ARCHIVE_MAX_BYTES,
+  DEFAULT_ARCHIVE_MAX_FILES,
+  createDeckArchiveBuffer,
+} from "../src/utils/deck-archive.js";
 import { packPresentation } from "../src/export/pack.js";
 import {
+  DEFAULT_ARCHIVE_MAX_BYTES as LOCAL_MAX_BYTES,
+  DEFAULT_ARCHIVE_MAX_FILES as LOCAL_MAX_FILES,
   parseDeckArchive,
   rewriteImportedPresentationAssetPaths,
 } from "../src/utils/local-deck.js";
@@ -74,6 +80,21 @@ test("packPresentation round-trips examples/image-demo.json through parseDeckArc
 
     const jsonText = await parsed.filesByPath.get(parsed.entryJsonPath).text();
     const deck = JSON.parse(jsonText);
+
+    // Compare unpacked asset bytes against source files in examples/assets/
+    const sourceBytesByBasename = new Map(
+      ["sample-1.jpg", "sample-2.jpg", "sample-3.jpg"].map((name) => [
+        name,
+        new Uint8Array(readFileSync(resolve(repoRoot, "examples/assets", name))),
+      ]),
+    );
+    for (const [name, expectedBytes] of sourceBytesByBasename) {
+      const unpackedFile = parsed.filesByPath.get(`assets/${name}`);
+      assert.ok(unpackedFile, `Expected assets/${name} in unpacked archive`);
+      const actualBytes = new Uint8Array(await unpackedFile.arrayBuffer());
+      assert.deepEqual(actualBytes, expectedBytes);
+    }
+
     const rewritten = rewriteImportedPresentationAssetPaths(deck, {
       createObjectUrl(file) {
         return `blob:${file.name}`;
@@ -85,13 +106,21 @@ test("packPresentation round-trips examples/image-demo.json through parseDeckArc
     assert.equal(rewritten.unresolvedAssets.length, 0);
     assert.equal(rewritten.objectUrls.length, 3);
 
+    const imageSrcs = [];
     for (const slide of rewritten.presentationData.presentation.slides) {
       for (const element of slide.elements || []) {
         if (element.type === "image") {
-          assert.match(element.src, /^blob:sample-[123]\.jpg$/);
+          imageSrcs.push(element.src);
         }
       }
     }
+    assert.deepEqual(imageSrcs, [
+      "blob:sample-1.jpg",
+      "blob:sample-2.jpg",
+      "blob:sample-1.jpg",
+      "blob:sample-3.jpg",
+      "blob:sample-2.jpg",
+    ]);
   });
 });
 
@@ -100,11 +129,10 @@ test("packPresentation packs branding logo, background image, deduplicates share
     mkdirSync(join(dir, "a"), { recursive: true });
     mkdirSync(join(dir, "b"), { recursive: true });
 
-    writeFileSync(join(dir, "a", "chart.png"), ONE_PIXEL_PNG);
-    writeFileSync(
-      join(dir, "b", "chart.png"),
-      Buffer.concat([ONE_PIXEL_PNG, Buffer.from("alt")]),
-    );
+    const chartABytes = ONE_PIXEL_PNG;
+    const chartBBytes = Buffer.concat([ONE_PIXEL_PNG, Buffer.from("alt")]);
+    writeFileSync(join(dir, "a", "chart.png"), chartABytes);
+    writeFileSync(join(dir, "b", "chart.png"), chartBBytes);
     writeFileSync(join(dir, "logo.png"), ONE_PIXEL_PNG);
     writeFileSync(join(dir, "bg.png"), ONE_PIXEL_PNG);
 
@@ -188,6 +216,17 @@ test("packPresentation packs branding logo, background image, deduplicates share
       "data:image/png;base64,AAAA",
     );
     assert.equal(loadedDeck.presentation.slides[1].background, "#F8FAFC");
+
+    const chartARef = loadedDeck.presentation.slides[0].elements[0].src.slice(2);
+    const chartBRef = loadedDeck.presentation.slides[0].elements[2].src.slice(2);
+    assert.deepEqual(
+      new Uint8Array(await parsed.filesByPath.get(chartARef).arrayBuffer()),
+      new Uint8Array(chartABytes),
+    );
+    assert.deepEqual(
+      new Uint8Array(await parsed.filesByPath.get(chartBRef).arrayBuffer()),
+      new Uint8Array(chartBBytes),
+    );
 
     const rewritten = rewriteImportedPresentationAssetPaths(loadedDeck, {
       createObjectUrl(file) {
@@ -298,7 +337,7 @@ test("createDeckArchiveBuffer works with browser Blob and Uint8Array inputs", as
   assert.ok(parsed.filesByPath.has("assets/b.png"));
 });
 
-test("parseDeckArchive strips a single wrapper folder, ignores __MACOSX/.DS_Store, and honors manifest.entry", async () => {
+test("parseDeckArchive strips a single wrapper folder, ignores __MACOSX/.DS_Store/AppleDouble, and honors manifest.entry", async () => {
   const zip = new JSZip();
   zip.file(
     "my-talk/manifest.json",
@@ -308,6 +347,7 @@ test("parseDeckArchive strips a single wrapper folder, ignores __MACOSX/.DS_Stor
   zip.file("my-talk/assets/chart.png", ONE_PIXEL_PNG);
   zip.file("__MACOSX/my-talk/._deck.json", "junk");
   zip.file("my-talk/.DS_Store", "junk");
+  zip.file("my-talk/assets/._chart.png", "appledouble");
 
   const bytes = await zip.generateAsync({ type: "uint8array" });
   const parsed = await parseDeckArchive(bytes);
@@ -318,12 +358,41 @@ test("parseDeckArchive strips a single wrapper folder, ignores __MACOSX/.DS_Stor
   assert.equal(parsed.filesByPath.has("my-talk/assets/chart.png"), false);
   assert.equal(parsed.filesByPath.has("my-talk/.DS_Store"), false);
   assert.equal(parsed.filesByPath.has(".DS_Store"), false);
+  assert.equal(parsed.filesByPath.has("assets/._chart.png"), false);
 });
 
-test("parseDeckArchive rejects unsafe archive entry paths", async () => {
+test("parseDeckArchive rejects missing manifest.entry and handles manifest-only archives", async () => {
+  const missingEntryZip = new JSZip();
+  missingEntryZip.file(
+    "manifest.json",
+    JSON.stringify({ schemaVersion: 1, entry: "missing.json" }),
+  );
+  const missingBytes = await missingEntryZip.generateAsync({
+    type: "uint8array",
+  });
+  await assert.rejects(
+    () => parseDeckArchive(missingBytes),
+    /Archive manifest entry not found: missing\.json/,
+  );
+
+  const manifestOnlyZip = new JSZip();
+  manifestOnlyZip.file(
+    "manifest.json",
+    JSON.stringify({ schemaVersion: 1, title: "Empty" }),
+  );
+  const manifestOnlyBytes = await manifestOnlyZip.generateAsync({
+    type: "uint8array",
+  });
+  const parsed = await parseDeckArchive(manifestOnlyBytes);
+  assert.equal(parsed.entryJsonPath, null);
+  assert.deepEqual(parsed.jsonFiles, []);
+});
+
+test("parseDeckArchive rejects unsafe archive entry paths even when JSZip normalizes entry names", async () => {
   const unsafePaths = [
     "../evil.txt",
     "assets/../../evil.txt",
+    "x/../presentation.json",
     "/etc/passwd",
     "C:/windows/system32/evil.txt",
     "assets/bad\0name.png",
@@ -332,15 +401,32 @@ test("parseDeckArchive rejects unsafe archive entry paths", async () => {
 
   for (const unsafePath of unsafePaths) {
     const zip = new JSZip();
-    zip.file(unsafePath, "evil");
+    zip.file(unsafePath, "evil", { createFolders: false });
     const bytes = await zip.generateAsync({ type: "uint8array" });
 
     await assert.rejects(
       () => parseDeckArchive(bytes),
-      /Unsafe archive entry path/,
+      (error) => {
+        assert.match(error.message, /Unsafe archive entry path/);
+        assert.ok(
+          error.message.includes(unsafePath),
+          `Expected error "${error.message}" to include original path "${unsafePath}"`,
+        );
+        return true;
+      },
       `Expected rejection for ${JSON.stringify(unsafePath)}`,
     );
   }
+
+  // Harmless ./ directory and ./-prefixed relative file must still succeed.
+  const benignZip = new JSZip();
+  benignZip.folder("./assets");
+  benignZip.file("./presentation.json", JSON.stringify({ presentation: { slides: [] } }), {
+    createFolders: false,
+  });
+  const benignBytes = await benignZip.generateAsync({ type: "uint8array" });
+  const benignParsed = await parseDeckArchive(benignBytes);
+  assert.equal(benignParsed.entryJsonPath, "presentation.json");
 });
 
 test("parseDeckArchive rejects archives exceeding maxFiles or actual decompressed maxBytes", async () => {
@@ -355,24 +441,205 @@ test("parseDeckArchive rejects archives exceeding maxFiles or actual decompresse
     /maximum file count/,
   );
 
-  // Highly compressible payload: compressed archive is well under 64 bytes of payload,
-  // while actual decompressed content is 200 bytes.
+  // Highly compressible ~100 KB payload: compressed archive is far under 10,000 bytes,
+  // while actual decompressed content is 100,000 bytes.
   const bombZip = new JSZip();
-  bombZip.file("payload.txt", "A".repeat(200));
+  bombZip.file("payload.txt", "A".repeat(100_000));
   const bombBytes = await bombZip.generateAsync({
     type: "uint8array",
     compression: "DEFLATE",
     compressionOptions: { level: 9 },
   });
+  assert.ok(
+    bombBytes.length < 10_000,
+    `Expected compressed bomb (${bombBytes.length}) to be < 10000 bytes`,
+  );
 
   await assert.rejects(
-    () => parseDeckArchive(bombBytes, { maxBytes: 64 }),
+    () => parseDeckArchive(bombBytes, { maxBytes: 10_000 }),
+    /maximum decompressed size/,
+  );
+
+  // Cumulative multi-entry enforcement: two 40-byte entries exceed maxBytes: 64.
+  const multiZip = new JSZip();
+  multiZip.file("first.txt", "B".repeat(40));
+  multiZip.file("second.txt", "C".repeat(40));
+  const multiBytes = await multiZip.generateAsync({
+    type: "uint8array",
+    compression: "STORE",
+  });
+  await assert.rejects(
+    () => parseDeckArchive(multiBytes, { maxBytes: 64 }),
     /maximum decompressed size/,
   );
 });
 
-test("apb pack CLI creates a non-empty portable archive", () => {
-  return withTempDir((dir) => {
+test("shared archive limits are exported and createDeckArchiveBuffer flags root-escaping relative paths", async () => {
+  assert.equal(DEFAULT_ARCHIVE_MAX_FILES, 500);
+  assert.equal(DEFAULT_ARCHIVE_MAX_BYTES, 50 * 1024 * 1024);
+  assert.equal(LOCAL_MAX_FILES, DEFAULT_ARCHIVE_MAX_FILES);
+  assert.equal(LOCAL_MAX_BYTES, DEFAULT_ARCHIVE_MAX_BYTES);
+
+  const result = await createDeckArchiveBuffer({
+    presentationData: {
+      presentation: {
+        metadata: { title: "Escape Check", theme: "default" },
+        slides: [
+          {
+            id: "s1",
+            layout: "single-column",
+            elements: [{ type: "image", src: "../outside.png" }],
+          },
+        ],
+      },
+    },
+    filesByPath: new Map([["outside.png", new Uint8Array(ONE_PIXEL_PNG)]]),
+  });
+
+  assert.equal(result.assetCount, 0);
+  assert.deepEqual(result.missingAssets, [
+    { assetPath: "../outside.png", resolvedPath: null },
+  ]);
+});
+
+test("packPresentation enforces deck-relative resolution order and rejects unsafe output paths", async () => {
+  await withTempDir(async (dir) => {
+    const deckDir = join(dir, "deck");
+    const cwdDir = join(dir, "cwd");
+    mkdirSync(join(deckDir, "assets"), { recursive: true });
+    mkdirSync(join(cwdDir, "assets"), { recursive: true });
+
+    const deckAssetBytes = Buffer.concat([ONE_PIXEL_PNG, Buffer.from("deck")]);
+    const cwdAssetBytes = Buffer.concat([ONE_PIXEL_PNG, Buffer.from("cwd")]);
+    writeFileSync(join(deckDir, "assets", "pic.png"), deckAssetBytes);
+    writeFileSync(join(cwdDir, "assets", "pic.png"), cwdAssetBytes);
+
+    const deckPath = join(deckDir, "deck.json");
+    writeFileSync(
+      deckPath,
+      JSON.stringify({
+        presentation: {
+          metadata: { title: "Resolution Order", theme: "default" },
+          slides: [
+            {
+              id: "s1",
+              layout: "single-column",
+              elements: [{ type: "image", src: "/assets/pic.png" }],
+            },
+          ],
+        },
+      }),
+    );
+
+    const originalCwd = process.cwd();
+    let packed;
+    try {
+      process.chdir(cwdDir);
+      packed = await packPresentation({
+        presentationPath: deckPath,
+        outputPath: join(dir, "out.apb"),
+      });
+    } finally {
+      process.chdir(originalCwd);
+    }
+
+    const parsed = await parseDeckArchive(readFileSync(packed.outputPath));
+    assert.deepEqual(
+      new Uint8Array(await parsed.filesByPath.get("assets/pic.png").arrayBuffer()),
+      new Uint8Array(deckAssetBytes),
+    );
+
+    await assert.rejects(
+      () => packPresentation({ presentationPath: deckPath, outputPath: deckPath }),
+      /cannot overwrite the presentation JSON/,
+    );
+    await assert.rejects(
+      () =>
+        packPresentation({
+          presentationPath: deckPath,
+          outputPath: join(dir, "bad.txt"),
+        }),
+      /must end with \.apb or \.zip/,
+    );
+    await assert.rejects(
+      () =>
+        packPresentation({
+          presentationPath: deckPath,
+          outputPath: join(deckDir, "assets", "pic.png"),
+        }),
+      /must end with \.apb or \.zip/,
+    );
+
+    // Also verify exact collision check when a packed asset itself has a .zip extension.
+    const zipAssetPath = join(deckDir, "bundle.zip");
+    writeFileSync(zipAssetPath, Buffer.from("zip-asset"));
+    const zipAssetDeckPath = join(deckDir, "zip-asset-deck.json");
+    writeFileSync(
+      zipAssetDeckPath,
+      JSON.stringify({
+        presentation: {
+          metadata: { title: "Asset Collision", theme: "default" },
+          slides: [
+            {
+              id: "s1",
+              layout: "single-column",
+              elements: [{ type: "image", src: "./bundle.zip" }],
+            },
+          ],
+        },
+      }),
+    );
+    await assert.rejects(
+      () =>
+        packPresentation({
+          presentationPath: zipAssetDeckPath,
+          outputPath: zipAssetPath,
+        }),
+      /cannot overwrite a packed asset/,
+    );
+  });
+});
+
+test("packPresentation warns when archive exceeds default import file count limit", async () => {
+  await withTempDir(async (dir) => {
+    const elements = [];
+    for (let index = 0; index < DEFAULT_ARCHIVE_MAX_FILES - 1; index += 1) {
+      const name = `img-${index}.png`;
+      writeFileSync(join(dir, name), ONE_PIXEL_PNG);
+      elements.push({ type: "image", src: `./${name}` });
+    }
+    const deckPath = join(dir, "many.json");
+    writeFileSync(
+      deckPath,
+      JSON.stringify({
+        presentation: {
+          metadata: { title: "Many Assets", theme: "default" },
+          slides: [{ id: "s1", layout: "single-column", elements }],
+        },
+      }),
+    );
+
+    const warnings = [];
+    const originalWarn = console.warn;
+    console.warn = (...args) => warnings.push(args.join(" "));
+    try {
+      const packed = await packPresentation({
+        presentationPath: deckPath,
+        outputPath: join(dir, "many.apb"),
+      });
+      assert.ok(packed.fileCount > DEFAULT_ARCHIVE_MAX_FILES);
+    } finally {
+      console.warn = originalWarn;
+    }
+
+    assert.ok(
+      warnings.some((line) => line.includes("exceeding default import limit")),
+    );
+  });
+});
+
+test("apb pack CLI creates a valid portable archive and handles flags and errors", async () => {
+  await withTempDir(async (dir) => {
     const outputPath = join(dir, "cli-smoke.apb");
     const stdout = execFileSync(
       process.execPath,
@@ -382,5 +649,61 @@ test("apb pack CLI creates a non-empty portable archive", () => {
 
     assert.match(stdout, /Packed archive:/);
     assert.ok(statSync(outputPath).size > 0);
+
+    const parsed = await parseDeckArchive(readFileSync(outputPath));
+    assert.equal(parsed.entryJsonPath, "presentation.json");
+    assert.deepEqual(parsed.jsonFiles, ["presentation.json"]);
+    assert.equal(parsed.manifest.assets.length, 3);
+
+    const helpOutput = execFileSync(
+      process.execPath,
+      ["bin/apb.js", "pack", "--help"],
+      { cwd: repoRoot, encoding: "utf-8", stdio: "pipe" },
+    );
+    assert.match(helpOutput, /Usage: apb pack/);
+
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, ["bin/apb.js", "pack"], {
+          cwd: repoRoot,
+          encoding: "utf-8",
+          stdio: "pipe",
+        }),
+      (error) => {
+        assert.equal(error.status, 1);
+        assert.match(error.stderr, /Missing presentation JSON path/);
+        return true;
+      },
+    );
+
+    assert.throws(
+      () =>
+        execFileSync(
+          process.execPath,
+          ["bin/apb.js", "pack", "examples/image-demo.json", "--bogus"],
+          { cwd: repoRoot, encoding: "utf-8", stdio: "pipe" },
+        ),
+      (error) => {
+        assert.equal(error.status, 1);
+        assert.match(error.stderr, /Unknown option: --bogus/);
+        return true;
+      },
+    );
+
+    const invalidDeckPath = join(dir, "invalid.json");
+    writeFileSync(invalidDeckPath, JSON.stringify({ presentation: {} }));
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, ["bin/apb.js", "pack", invalidDeckPath], {
+          cwd: repoRoot,
+          encoding: "utf-8",
+          stdio: "pipe",
+        }),
+      (error) => {
+        assert.equal(error.status, 1);
+        assert.match(error.stderr, /Presentation validation failed/);
+        return true;
+      },
+    );
   });
 });

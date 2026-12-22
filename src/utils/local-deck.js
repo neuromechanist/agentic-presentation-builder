@@ -1,7 +1,13 @@
 import JSZip from "jszip";
+import {
+  DEFAULT_ARCHIVE_MAX_BYTES,
+  DEFAULT_ARCHIVE_MAX_FILES,
+  isLocalAssetReference,
+  normalizeRelativePath,
+} from "./deck-archive.js";
 
-const DEFAULT_MAX_ARCHIVE_FILES = 500;
-const DEFAULT_MAX_ARCHIVE_BYTES = 50 * 1024 * 1024;
+export { DEFAULT_ARCHIVE_MAX_BYTES, DEFAULT_ARCHIVE_MAX_FILES };
+
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-zA-Z]:/;
 
 export function createImportedDeckFileCatalog(files, options = {}) {
@@ -48,8 +54,8 @@ export function createImportedDeckFileCatalog(files, options = {}) {
 
 export async function parseDeckArchive(archiveData, options = {}) {
   const {
-    maxFiles = DEFAULT_MAX_ARCHIVE_FILES,
-    maxBytes = DEFAULT_MAX_ARCHIVE_BYTES,
+    maxFiles = DEFAULT_ARCHIVE_MAX_FILES,
+    maxBytes = DEFAULT_ARCHIVE_MAX_BYTES,
     stripRootFolder = "auto",
   } = options;
 
@@ -63,14 +69,19 @@ export async function parseDeckArchive(archiveData, options = {}) {
   const fileEntries = [];
 
   for (const entryName of entryNames) {
-    validateArchiveEntryPath(entryName);
-
-    if (shouldIgnoreArchiveEntry(entryName)) {
+    const zipEntry = zip.files[entryName];
+    if (zipEntry.dir) {
       continue;
     }
 
-    const zipEntry = zip.files[entryName];
-    if (zipEntry.dir) {
+    const originalName = zipEntry.unsafeOriginalName ?? entryName;
+    validateArchiveEntryPath(originalName);
+    validateArchiveEntryPath(entryName);
+
+    if (
+      shouldIgnoreArchiveEntry(originalName) ||
+      shouldIgnoreArchiveEntry(entryName)
+    ) {
       continue;
     }
 
@@ -127,20 +138,17 @@ export async function parseDeckArchive(archiveData, options = {}) {
 
     if (manifest && typeof manifest.entry === "string") {
       validateArchiveEntryPath(manifest.entry);
-      const normalizedEntry = normalizePath(manifest.entry);
-      if (catalog.filesByPath.has(normalizedEntry)) {
-        manifestEntryPath = normalizedEntry;
+      const normalizedEntry = normalizeRelativePath(manifest.entry);
+      if (!normalizedEntry || !catalog.filesByPath.has(normalizedEntry)) {
+        throw new Error(
+          `Archive manifest entry not found: ${manifest.entry}`,
+        );
       }
+      manifestEntryPath = normalizedEntry;
     }
   }
 
-  const hasNonManifestJson = catalog.jsonFiles.some(
-    (path) => path !== "manifest.json",
-  );
-  const jsonFiles =
-    manifestEntryPath || hasNonManifestJson
-      ? catalog.jsonFiles.filter((path) => path !== "manifest.json")
-      : catalog.jsonFiles;
+  const jsonFiles = catalog.jsonFiles.filter((path) => path !== "manifest.json");
 
   let entryJsonPath = manifestEntryPath;
   if (!entryJsonPath) {
@@ -191,6 +199,7 @@ export function rewriteImportedPresentationAssetPaths(
       objectUrlByPath,
       objectUrls,
       unresolvedAssets,
+      { isBackground: true },
     );
 
     for (const element of slide.elements || []) {
@@ -223,10 +232,19 @@ function resolveImportedAssetReference(
   objectUrlByPath,
   objectUrls,
   unresolvedAssets,
+  { isBackground = false } = {},
 ) {
+  if (!isLocalAssetReference(assetPath, { isBackground })) {
+    return assetPath;
+  }
+
   const resolvedPath = resolveImportedAssetPath(assetPath, jsonRelativePath);
 
   if (!resolvedPath) {
+    unresolvedAssets.push({
+      assetPath,
+      resolvedPath: null,
+    });
     return assetPath;
   }
 
@@ -254,20 +272,12 @@ function resolveImportedAssetPath(assetPath, jsonRelativePath) {
     return null;
   }
 
-  if (assetPath.startsWith("#") || assetPath.startsWith("//")) {
-    return null;
-  }
-
-  if (hasRemoteProtocol(assetPath)) {
-    return null;
-  }
-
   if (assetPath.startsWith("/")) {
-    return normalizePath(assetPath.slice(1));
+    return normalizeRelativePath(assetPath.slice(1));
   }
 
   const baseDirectory = dirname(jsonRelativePath);
-  return normalizePath(joinRelativePath(baseDirectory, assetPath));
+  return normalizeRelativePath(joinRelativePath(baseDirectory, assetPath));
 }
 
 function resolveShouldStripRoot(entries, stripRootFolder) {
@@ -337,7 +347,7 @@ function shouldIgnoreArchiveEntry(rawPath) {
   }
 
   const baseName = segments[segments.length - 1];
-  return baseName === ".DS_Store";
+  return baseName === ".DS_Store" || baseName.startsWith("._");
 }
 
 async function readArchiveEntryBytes(entry, cumulativeBytes, maxBytes) {
@@ -446,26 +456,5 @@ function joinRelativePath(baseDirectory, relativePath) {
 }
 
 function normalizePath(path) {
-  const segments = path.replaceAll("\\", "/").split("/");
-  const normalizedSegments = [];
-
-  for (const segment of segments) {
-    if (!segment || segment === ".") {
-      continue;
-    }
-
-    if (segment === "..") {
-      normalizedSegments.pop();
-      continue;
-    }
-
-    normalizedSegments.push(segment);
-  }
-
-  return normalizedSegments.join("/");
-}
-
-function hasRemoteProtocol(value) {
-  const protocolMatch = value.match(/^([a-zA-Z][a-zA-Z\d+.-]*):/);
-  return Boolean(protocolMatch);
+  return normalizeRelativePath(path);
 }

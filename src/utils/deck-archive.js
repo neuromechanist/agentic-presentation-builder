@@ -1,5 +1,8 @@
 import JSZip from "jszip";
 
+export const DEFAULT_ARCHIVE_MAX_FILES = 500;
+export const DEFAULT_ARCHIVE_MAX_BYTES = 50 * 1024 * 1024;
+
 const CSS_BACKGROUND_FUNCTION_PATTERN =
   /^(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklch|oklab|color|color-mix|var|linear-gradient|radial-gradient|conic-gradient|repeating-linear-gradient|repeating-radial-gradient)\s*\(/i;
 
@@ -24,6 +27,7 @@ export async function createDeckArchiveBuffer({
   const packedAssets = [];
   const missingAssets = [];
   const missingSeen = new Set();
+  let totalUncompressedBytes = 0;
 
   const rewriteRef = async (rawValue, { isBackground = false } = {}) => {
     if (!isLocalAssetReference(rawValue, { isBackground })) {
@@ -63,6 +67,7 @@ export async function createDeckArchiveBuffer({
     const bytes = await toUint8Array(fileRef);
 
     zip.file(archivePath, bytes, { binary: true });
+    totalUncompressedBytes += bytes.byteLength;
     archivePathByFileRef.set(fileRef, archivePath);
     archivePathByResolvedKey.set(key, archivePath);
     packedAssets.push(archivePath);
@@ -101,8 +106,15 @@ export async function createDeckArchiveBuffer({
     assets: packedAssets,
   };
 
-  zip.file("manifest.json", JSON.stringify(manifest, null, 2));
-  zip.file("presentation.json", JSON.stringify(clonedPresentation, null, 2));
+  const manifestJson = JSON.stringify(manifest, null, 2);
+  const presentationJson = JSON.stringify(clonedPresentation, null, 2);
+  const encoder = new TextEncoder();
+  totalUncompressedBytes +=
+    encoder.encode(manifestJson).byteLength +
+    encoder.encode(presentationJson).byteLength;
+
+  zip.file("manifest.json", manifestJson);
+  zip.file("presentation.json", presentationJson);
 
   const buffer = await zip.generateAsync({
     type: "uint8array",
@@ -114,6 +126,8 @@ export async function createDeckArchiveBuffer({
     buffer,
     manifest,
     assetCount: packedAssets.length,
+    fileCount: packedAssets.length + 2,
+    totalUncompressedBytes,
     missingAssets,
   };
 }
@@ -202,6 +216,9 @@ function resolveArchiveLookupPath(assetPath, jsonRelativePath) {
 
 function getDirname(pathValue) {
   const normalized = normalizeRelativePath(pathValue);
+  if (!normalized) {
+    return "";
+  }
   const lastSlash = normalized.lastIndexOf("/");
   if (lastSlash === -1) {
     return "";
@@ -209,7 +226,7 @@ function getDirname(pathValue) {
   return normalized.slice(0, lastSlash);
 }
 
-function normalizeRelativePath(pathValue) {
+export function normalizeRelativePath(pathValue) {
   const segments = String(pathValue).replaceAll("\\", "/").split("/");
   const output = [];
 
@@ -218,6 +235,9 @@ function normalizeRelativePath(pathValue) {
       continue;
     }
     if (segment === "..") {
+      if (output.length === 0) {
+        return null;
+      }
       output.pop();
       continue;
     }

@@ -203,3 +203,53 @@ test('rewriteImportedPresentationAssetPaths resolves branding logo asset', () =>
   );
   assert.equal(result.unresolvedAssets.length, 0);
 });
+
+test('rewriteImportedPresentationAssetPaths skips CSS backgrounds and flags root-escaping relative paths', () => {
+  const presentation = {
+    presentation: {
+      metadata: {
+        title: 'Edge Cases',
+        theme: 'default'
+      },
+      slides: [
+        {
+          background: 'linear-gradient(to right, #000, #fff)',
+          elements: [
+            {
+              type: 'image',
+              src: '../outside.png'
+            }
+          ]
+        },
+        {
+          background: 'rebeccapurple',
+          elements: []
+        }
+      ]
+    }
+  };
+
+  const result = rewriteImportedPresentationAssetPaths(presentation, {
+    createObjectUrl() {
+      assert.fail('createObjectUrl should not be called');
+    },
+    filesByPath: new Map([
+      ['presentation.json', { name: 'presentation.json' }],
+      ['outside.png', { name: 'outside.png' }]
+    ]),
+    jsonRelativePath: 'presentation.json'
+  });
+
+  assert.equal(
+    result.presentationData.presentation.slides[0].background,
+    'linear-gradient(to right, #000, #fff)'
+  );
+  assert.equal(result.presentationData.presentation.slides[1].background, 'rebeccapurple');
+  assert.equal(result.presentationData.presentation.slides[0].elements[0].src, '../outside.png');
+  assert.deepEqual(result.unresolvedAssets, [
+    {
+      assetPath: '../outside.png',
+      resolvedPath: null
+    }
+  ]);
+});

@@ -3,6 +3,8 @@ import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validatePresentation } from "../validator/index.js";
 import {
+  DEFAULT_ARCHIVE_MAX_BYTES,
+  DEFAULT_ARCHIVE_MAX_FILES,
   createDeckArchiveBuffer,
   isLocalAssetReference,
 } from "../utils/deck-archive.js";
@@ -32,6 +34,19 @@ export async function packPresentation({ presentationPath, outputPath } = {}) {
     ? resolve(outputPath)
     : resolve(baseDir, defaultOutputName);
 
+  if (resolvedOutputPath === resolvedPresentationPath) {
+    throw new Error(
+      `Output path cannot overwrite the presentation JSON: ${resolvedOutputPath}`,
+    );
+  }
+
+  const outputExt = extname(resolvedOutputPath).toLowerCase();
+  if (outputExt !== ".apb" && outputExt !== ".zip") {
+    throw new Error(
+      `Output path must end with .apb or .zip: ${resolvedOutputPath}`,
+    );
+  }
+
   const assetRefs = collectAssetReferences(presentationData);
   const filesByPath = new Map();
   const bytesByAbsPath = new Map();
@@ -60,12 +75,36 @@ export async function packPresentation({ presentationPath, outputPath } = {}) {
     filesByPath.set(assetPath, bytes);
   }
 
-  const { buffer, manifest, assetCount, missingAssets } =
-    await createDeckArchiveBuffer({
-      presentationData,
-      filesByPath,
-      jsonRelativePath: "presentation.json",
-    });
+  if (bytesByAbsPath.has(resolvedOutputPath)) {
+    throw new Error(
+      `Output path cannot overwrite a packed asset: ${resolvedOutputPath}`,
+    );
+  }
+
+  const {
+    buffer,
+    manifest,
+    assetCount,
+    fileCount,
+    totalUncompressedBytes,
+    missingAssets,
+  } = await createDeckArchiveBuffer({
+    presentationData,
+    filesByPath,
+    jsonRelativePath: "presentation.json",
+  });
+
+  if (fileCount > DEFAULT_ARCHIVE_MAX_FILES) {
+    console.warn(
+      `Warning: archive contains ${fileCount} files, exceeding default import limit (${DEFAULT_ARCHIVE_MAX_FILES}).`,
+    );
+  }
+
+  if (totalUncompressedBytes > DEFAULT_ARCHIVE_MAX_BYTES) {
+    console.warn(
+      `Warning: archive uncompressed size (${totalUncompressedBytes} bytes) exceeds default import limit (${DEFAULT_ARCHIVE_MAX_BYTES} bytes).`,
+    );
+  }
 
   for (const missing of missingAssets) {
     console.warn(
@@ -79,6 +118,8 @@ export async function packPresentation({ presentationPath, outputPath } = {}) {
   return {
     outputPath: resolvedOutputPath,
     assetCount,
+    fileCount,
+    totalUncompressedBytes,
     missingAssets,
     manifest,
     validationResult,
@@ -126,9 +167,9 @@ function resolveLocalAssetOnDisk(assetPath, baseDir) {
 
     const trimmed = assetPath.replace(/^\/+/, "");
     const candidates = [
-      resolve(process.cwd(), trimmed),
       resolve(baseDir, trimmed),
       resolve(baseDir, "..", trimmed),
+      resolve(process.cwd(), trimmed),
     ];
 
     for (const candidate of candidates) {
