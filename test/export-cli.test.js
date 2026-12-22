@@ -39,6 +39,10 @@ test("inferExportFormat only accepts supported extensions", () => {
   assert.equal(inferExportFormat("/tmp/deck.pdf"), "pdf");
   assert.equal(inferExportFormat("/tmp/deck.pptx"), "pptx");
   assert.equal(inferExportFormat("/tmp/deck.html"), "html");
+  assert.equal(inferExportFormat("/tmp/deck.mp4"), "mp4");
+  assert.equal(inferExportFormat("/tmp/deck.webm"), "webm");
+  assert.equal(inferExportFormat("/tmp/deck.zip"), "zip");
+  assert.equal(inferExportFormat("/tmp/deck.apb"), "apb");
   assert.equal(inferExportFormat("/tmp/deck.odp"), null);
 });
 
@@ -177,6 +181,169 @@ test("apb export CLI exits 1 with validation errors on invalid deck JSON", async
         return true;
       },
     );
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
+});
+
+test("parseExportCliArgs accepts mp4, webm, zip, and apb formats and video flags", () => {
+  const mp4Args = parseExportCliArgs([
+    "examples/hello-world.json",
+    "--format",
+    "mp4",
+    "--fps",
+    "24",
+    "--slide-duration",
+    "3.5",
+    "--fragment-duration",
+    "1.25",
+    "--transition-duration",
+    "0.5",
+    "--no-fragments",
+    "--width",
+    "1280",
+    "--height",
+    "720",
+    "--ffmpeg-path",
+    "/opt/homebrew/bin/ffmpeg",
+  ]);
+
+  assert.equal(mp4Args.format, "mp4");
+  assert.match(mp4Args.outputPath, /hello-world\.mp4$/);
+  assert.equal(mp4Args.fps, 24);
+  assert.equal(mp4Args.slideDuration, 3.5);
+  assert.equal(mp4Args.fragmentDuration, 1.25);
+  assert.equal(mp4Args.transitionDuration, 0.5);
+  assert.equal(mp4Args.includeFragments, false);
+  assert.equal(mp4Args.width, 1280);
+  assert.equal(mp4Args.height, 720);
+  assert.equal(mp4Args.ffmpegPath, "/opt/homebrew/bin/ffmpeg");
+
+  const webmArgs = parseExportCliArgs([
+    "examples/hello-world.json",
+    "--format=webm",
+    "--fps=15",
+    "--slide-duration=2",
+    "--fragment-duration=0.75",
+    "--transition-duration=0",
+    "--width=640",
+    "--height=360",
+  ]);
+  assert.equal(webmArgs.format, "webm");
+  assert.match(webmArgs.outputPath, /hello-world\.webm$/);
+  assert.equal(webmArgs.fps, 15);
+  assert.equal(webmArgs.slideDuration, 2);
+  assert.equal(webmArgs.fragmentDuration, 0.75);
+  assert.equal(webmArgs.transitionDuration, 0);
+  assert.equal(webmArgs.includeFragments, true);
+  assert.equal(webmArgs.width, 640);
+  assert.equal(webmArgs.height, 360);
+
+  const zipArgs = parseExportCliArgs([
+    "examples/hello-world.json",
+    "--format",
+    "zip",
+  ]);
+  assert.equal(zipArgs.format, "zip");
+  assert.match(zipArgs.outputPath, /hello-world\.zip$/);
+
+  const apbArgs = parseExportCliArgs([
+    "examples/hello-world.json",
+    "--format",
+    "apb",
+  ]);
+  assert.equal(apbArgs.format, "apb");
+  assert.match(apbArgs.outputPath, /hello-world\.apb$/);
+});
+
+test("parseExportCliArgs rejects invalid video numbers and dimensions", () => {
+  assert.throws(
+    () => parseExportCliArgs(["examples/hello-world.json", "--fps", "0"]),
+    /Invalid --fps/,
+  );
+  assert.throws(
+    () => parseExportCliArgs(["examples/hello-world.json", "--fps", "-15"]),
+    /Invalid --fps/,
+  );
+  assert.throws(
+    () =>
+      parseExportCliArgs([
+        "examples/hello-world.json",
+        "--slide-duration",
+        "-2",
+      ]),
+    /Invalid --slide-duration/,
+  );
+  assert.throws(
+    () =>
+      parseExportCliArgs([
+        "examples/hello-world.json",
+        "--slide-duration",
+        "0",
+      ]),
+    /Invalid --slide-duration/,
+  );
+  assert.throws(
+    () =>
+      parseExportCliArgs([
+        "examples/hello-world.json",
+        "--fragment-duration",
+        "-1",
+      ]),
+    /Invalid --fragment-duration/,
+  );
+  assert.throws(
+    () =>
+      parseExportCliArgs([
+        "examples/hello-world.json",
+        "--transition-duration",
+        "-0.2",
+      ]),
+    /Invalid --transition-duration/,
+  );
+  assert.throws(
+    () => parseExportCliArgs(["examples/hello-world.json", "--width", "0"]),
+    /Invalid --width/,
+  );
+  assert.throws(
+    () =>
+      parseExportCliArgs(["examples/hello-world.json", "--height", "360px"]),
+    /Invalid --height/,
+  );
+});
+
+test("formatExportCliUsage documents mp4, webm, zip, and apb formats", () => {
+  const usage = formatExportCliUsage();
+  assert.match(usage, /mp4\|webm\|zip\|apb/);
+  assert.match(usage, /--fps/);
+  assert.match(usage, /--slide-duration/);
+  assert.match(usage, /--no-fragments/);
+  assert.match(usage, /--ffmpeg-path/);
+});
+
+test("apb export CLI writes a zip archive via --format zip and exits 0", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "apb-export-cli-zip-"));
+  const outputPath = join(tempDir, "hello-world.zip");
+
+  try {
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        APB_BIN,
+        "export",
+        resolve(REPO_ROOT, "examples/hello-world.json"),
+        "--format",
+        "zip",
+        "--output",
+        outputPath,
+      ],
+      { cwd: REPO_ROOT },
+    );
+
+    assert.match(stdout, /Exported ZIP:/);
+    const bytes = await readFile(outputPath);
+    assert.equal(bytes[0], 0x50);
+    assert.equal(bytes[1], 0x4b);
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }

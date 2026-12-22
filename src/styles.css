@@ -33,7 +33,7 @@ body.export-mode {
   overflow: hidden;
 }
 
-body.export-mode .fragment {
+body.export-mode:not([data-video-fragments="true"]) .fragment {
   opacity: 1 !important;
   visibility: inherit !important;
   transform: none !important;

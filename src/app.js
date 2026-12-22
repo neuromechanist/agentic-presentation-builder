@@ -30,6 +30,9 @@ const params = new URLSearchParams(window.location.search);
 let presentationPath = params.get("presentation");
 const exportMode = normalizeExportMode(params.get("export"));
 const isExportMode = exportMode !== null;
+const isVideoExport = exportMode === "video";
+const isVideoFragmentsEnabled =
+  isVideoExport && params.get("fragments") !== "0";
 const PRESENTATION_MODE_STORAGE_KEY = "agentic-presentation-mode";
 const WARNINGS_VISIBILITY_STORAGE_KEY = "agentic-presentation-warnings";
 const presentationRole = getPresentationRole();
@@ -104,6 +107,11 @@ async function loadAndRenderPresentation(
     );
     document.body.classList.toggle("export-mode", isExportMode);
     document.body.dataset.exportFormat = exportMode || "";
+    if (isVideoFragmentsEnabled) {
+      document.body.dataset.videoFragments = "true";
+    } else {
+      delete document.body.dataset.videoFragments;
+    }
     const loading = document.getElementById("loading");
     loading.classList.remove("launcher-active");
     loading.style.display = "flex";
@@ -180,7 +188,8 @@ async function loadAndRenderPresentation(
           ? false
           : controls.progress,
       center: false,
-      transition: "slide",
+      transition: isVideoExport ? "none" : "slide",
+      backgroundTransition: isVideoExport ? "none" : "fade",
       slideNumber:
         presentationRole === "audience" || isExportMode
           ? false
@@ -194,7 +203,7 @@ async function loadAndRenderPresentation(
       minScale: 0.3,
       maxScale: 1.5,
       overview: false,
-      fragments: !isExportMode,
+      fragments: isVideoExport ? isVideoFragmentsEnabled : !isExportMode,
       pdfSeparateFragments: false,
     });
     // Override URL query parameters (e.g. ?showNotes=true) that Reveal merges after initOptions.
@@ -3451,7 +3460,7 @@ function escapeHtml(text) {
 }
 
 function normalizeExportMode(value) {
-  if (value === "pdf" || value === "pptx") {
+  if (value === "pdf" || value === "pptx" || value === "video") {
     return value;
   }
 
