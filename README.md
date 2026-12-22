@@ -97,7 +97,7 @@ Native ODP export is not implemented yet. The practical path today is `JSON -> P
 **Limitations of native PPTX mode:**
 
 - Reveal.js fragment animations are not yet mapped to PowerPoint entrance effects (planned for a future release)
-- Mermaid diagrams require a Chrome-compatible browser for rendering; without one they appear as source code placeholders
+- Native PPTX decks containing Mermaid diagrams require a Chrome-compatible browser (export fails without one)
 - Custom theme fonts are not embedded in the PPTX; the viewer machine needs the fonts installed
 
 ## Documentation
