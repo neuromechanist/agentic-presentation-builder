@@ -50,7 +50,7 @@ async function probeVideoStream(filePath, ffmpegPath) {
       "-select_streams",
       "v:0",
       "-show_entries",
-      "stream=codec_name,pix_fmt,width,height:format=duration",
+      "stream=codec_name,pix_fmt,color_range,color_space,color_primaries,color_transfer,width,height:format=duration",
       "-of",
       "json",
       filePath,
@@ -61,6 +61,10 @@ async function probeVideoStream(filePath, ffmpegPath) {
     return {
       codec: stream.codec_name,
       pixFmt: stream.pix_fmt,
+      colorRange: stream.color_range,
+      colorSpace: stream.color_space,
+      colorPrimaries: stream.color_primaries,
+      colorTransfer: stream.color_transfer,
       width: stream.width,
       height: stream.height,
       duration,
@@ -280,11 +284,11 @@ test("buildFfmpegArgs generates normalized monotonic xfade filter graphs for mp4
   assert.notEqual(filterIndex, -1);
   const filterGraph = mp4Plan.args[filterIndex + 1];
 
-  // Every input stream must be normalized with BT.709 color conversion, fps, yuv420p, and AVTB
+  // Every input stream must be normalized with full BT.709 color conversion, fps, yuv420p, and AVTB
   for (let i = 0; i < frames.length; i += 1) {
     assert.ok(
       filterGraph.includes(
-        `[${i}:v]fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,settb=AVTB[v${i}]`,
+        `[${i}:v]fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709,settb=AVTB[v${i}]`,
       ),
       `Missing normalization for input ${i}`,
     );
@@ -389,7 +393,7 @@ test("buildFfmpegArgs clamps transition duration on short slides, enforces 40 vs
   assert.match(aboveThreshold.fallbackReason, /41 frames/);
   assert.ok(
     aboveThreshold.args.includes(
-      "fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+      "fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709",
     ),
   );
 
@@ -522,6 +526,10 @@ test(
       const mp4Probe = await probeVideoStream(mp4Path, localFfmpeg);
       assert.equal(mp4Probe.codec, "h264");
       assert.equal(mp4Probe.pixFmt, "yuv420p");
+      assert.equal(mp4Probe.colorRange, "tv");
+      assert.equal(mp4Probe.colorSpace, "bt709");
+      assert.equal(mp4Probe.colorPrimaries, "bt709");
+      assert.equal(mp4Probe.colorTransfer, "bt709");
       assert.equal(mp4Probe.width, 640);
       assert.equal(mp4Probe.height, 360);
       assert.ok(
@@ -554,6 +562,10 @@ test(
       const webmProbe = await probeVideoStream(webmPath, localFfmpeg);
       assert.equal(webmProbe.codec, "vp9");
       assert.equal(webmProbe.pixFmt, "yuv420p");
+      assert.equal(webmProbe.colorRange, "tv");
+      assert.equal(webmProbe.colorSpace, "bt709");
+      assert.equal(webmProbe.colorPrimaries, "bt709");
+      assert.equal(webmProbe.colorTransfer, "bt709");
       assert.equal(webmProbe.width, 640);
       assert.equal(webmProbe.height, 360);
       assert.ok(
@@ -633,10 +645,10 @@ test(
         `Unexpected fragmented video duration: ${withFragProbe.duration}`,
       );
 
-      // Extract PNG stills at early (step 0), middle (step 1), and late (step 2) timestamps
-      // and confirm fragments visually appear step-by-step rather than all at once.
-      const extractStill = async (seconds, name) => {
-        const stillPath = join(tempDir, name);
+      // Extract raw RGB24 stills at early (two samples from step 0), middle (step 1), and late (step 2)
+      // timestamps and verify pixel-level changes strictly exceed intra-step compression noise.
+      const extractRgbFrame = async (seconds, name) => {
+        const rawPath = join(tempDir, name);
         await execFileAsync(localFfmpeg, [
           "-ss",
           String(seconds),
@@ -644,30 +656,59 @@ test(
           withFragPath,
           "-frames:v",
           "1",
+          "-f",
+          "rawvideo",
+          "-pix_fmt",
+          "rgb24",
           "-y",
-          stillPath,
+          rawPath,
         ]);
-        return readFile(stillPath);
+        return readFile(rawPath);
       };
-      const [earlyFrame, middleFrame, lateFrame] = await Promise.all([
-        extractStill(0.3, "early.png"),
-        extractStill(1.2, "middle.png"),
-        extractStill(2.2, "late.png"),
+      const measureRgbDiff = (bufA, bufB) => {
+        assert.equal(bufA.length, 640 * 360 * 3);
+        assert.equal(bufB.length, 640 * 360 * 3);
+        let changedPixels = 0;
+        let totalAbsDiff = 0;
+        for (let offset = 0; offset < bufA.length; offset += 3) {
+          const dr = Math.abs(bufA[offset] - bufB[offset]);
+          const dg = Math.abs(bufA[offset + 1] - bufB[offset + 1]);
+          const db = Math.abs(bufA[offset + 2] - bufB[offset + 2]);
+          totalAbsDiff += dr + dg + db;
+          if (Math.max(dr, dg, db) > 8) {
+            changedPixels += 1;
+          }
+        }
+        return {
+          changedPixels,
+          meanAbsDiff: totalAbsDiff / bufA.length,
+        };
+      };
+
+      const [earlyA, earlyB, middleFrame, lateFrame] = await Promise.all([
+        extractRgbFrame(0.2, "early-a.rgb"),
+        extractRgbFrame(0.5, "early-b.rgb"),
+        extractRgbFrame(1.2, "middle.rgb"),
+        extractRgbFrame(2.2, "late.rgb"),
       ]);
-      assert.notEqual(
-        Buffer.compare(earlyFrame, middleFrame),
-        0,
-        "Expected fragment A reveal to change frame between 0.3s and 1.2s",
+      const sameStepDiff = measureRgbDiff(earlyA, earlyB);
+      const step0ToStep1 = measureRgbDiff(earlyA, middleFrame);
+      const step1ToStep2 = measureRgbDiff(middleFrame, lateFrame);
+      const step0ToStep2 = measureRgbDiff(earlyA, lateFrame);
+
+      assert.ok(
+        step0ToStep1.changedPixels > sameStepDiff.changedPixels + 500 &&
+          step0ToStep1.meanAbsDiff > sameStepDiff.meanAbsDiff + 0.25,
+        `Expected fragment A reveal pixel diff (${JSON.stringify(step0ToStep1)}) to exceed same-step baseline (${JSON.stringify(sameStepDiff)})`,
       );
-      assert.notEqual(
-        Buffer.compare(middleFrame, lateFrame),
-        0,
-        "Expected fragment B reveal to change frame between 1.2s and 2.2s",
+      assert.ok(
+        step1ToStep2.changedPixels > sameStepDiff.changedPixels + 500 &&
+          step1ToStep2.meanAbsDiff > sameStepDiff.meanAbsDiff + 0.25,
+        `Expected fragment B reveal pixel diff (${JSON.stringify(step1ToStep2)}) to exceed same-step baseline (${JSON.stringify(sameStepDiff)})`,
       );
-      assert.notEqual(
-        Buffer.compare(earlyFrame, lateFrame),
-        0,
-        "Expected initial frame and final fragment frame to differ",
+      assert.ok(
+        step0ToStep2.changedPixels > step0ToStep1.changedPixels,
+        `Expected cumulative fragment diff (${step0ToStep2.changedPixels}) to exceed single-fragment diff (${step0ToStep1.changedPixels})`,
       );
 
       const noFrag = await exportPresentationToVideo({

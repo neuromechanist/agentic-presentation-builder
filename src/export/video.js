@@ -194,7 +194,7 @@ export function buildFfmpegArgs({
         "-i",
         manifestPath,
         "-vf",
-        `fps=${fps},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p`,
+        `fps=${fps},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709`,
         "-t",
         formatSeconds(totalDuration),
         ...codecArgs,
@@ -218,7 +218,7 @@ export function buildFfmpegArgs({
       frame.path,
     );
     filterParts.push(
-      `[${index}:v]fps=${fps},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,settb=AVTB[v${index}]`,
+      `[${index}:v]fps=${fps},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709,settb=AVTB[v${index}]`,
     );
   }
 
@@ -247,7 +247,7 @@ export function buildFfmpegArgs({
         cumulativeDuration + nextFrame.duration - clampedDuration;
     } else {
       filterParts.push(
-        `[${currentLabel}][v${index}]concat=n=2:v=1:a=0,fps=${fps},format=yuv420p,settb=AVTB[${outLabel}]`,
+        `[${currentLabel}][v${index}]concat=n=2:v=1:a=0,fps=${fps},format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709,settb=AVTB[${outLabel}]`,
       );
       cumulativeDuration += nextFrame.duration;
     }
