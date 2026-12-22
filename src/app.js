@@ -2008,6 +2008,7 @@ function createShortcutsHelp() {
     (event) => {
       if (
         isEditableEventTarget(event.target) ||
+        event.target?.closest?.("#companion-editor-drawer") ||
         document.body.dataset.overviewOpen === "true"
       ) {
         return;

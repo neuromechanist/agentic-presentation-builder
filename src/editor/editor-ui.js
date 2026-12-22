@@ -1064,6 +1064,7 @@ export function createCompanionEditor({
         renderHeaderStatus();
         return false;
       }
+      showNotice('');
       renderHeaderStatus();
       return true;
     } finally {
@@ -1072,12 +1073,12 @@ export function createCompanionEditor({
   }
 
   function renderAll() {
-    renderHeaderStatus();
-    renderAuditPill();
-    renderInspector();
     if (!suppressRawJsonSync) {
       syncRawJsonFromStore();
     }
+    renderHeaderStatus();
+    renderAuditPill();
+    renderInspector();
   }
 
   function setActiveTab(nextTab) {
@@ -1676,8 +1677,11 @@ export function createCompanionEditor({
       return;
     }
 
+    pendingTargetSlideIndex = resolved;
     flushPendingInspectorEdit();
+    pendingTargetSlideIndex = resolved;
     flushPendingRawJson();
+    pendingTargetSlideIndex = null;
     currentSlideIndex = resolved;
     rawDraftValidation = null;
     renderAll();

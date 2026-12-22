@@ -375,13 +375,20 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
     await page.keyboard.press("ArrowRight");
     await page.keyboard.press("p");
     await page.keyboard.press("s");
+    await page.keyboard.press("?");
     const nonInputShortcutGuard = await page.evaluate(() => ({
       slideIndex: window.Reveal.getIndices().h,
       presentationMode: document.body.classList.contains("presentation-mode"),
+      shortcutsOpen: Boolean(
+        document
+          .getElementById("shortcuts-overlay")
+          ?.classList.contains("visible"),
+      ),
       editorOpen: window.__presentationEditor.isOpen(),
     }));
     assert.equal(nonInputShortcutGuard.slideIndex, 0);
     assert.equal(nonInputShortcutGuard.presentationMode, false);
+    assert.equal(nonInputShortcutGuard.shortcutsOpen, false);
     assert.equal(nonInputShortcutGuard.editorOpen, true);
 
     // 5. Typing o, s, p, e, Space inside an editor input inserts characters and does NOT trigger shortcuts
@@ -507,6 +514,50 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
         !document.querySelector(
           "#companion-editor-drawer .editor-validation-banner-error",
         ) &&
+        document.querySelector("#companion-editor-drawer [data-editor-notice]")
+          .hidden === true &&
+        document.querySelector(".reveal .slides > section.present h1")
+          ?.textContent === "Raw JSON Updated",
+    );
+
+    // Round 2: Typing valid Raw JSON and immediately navigating to slide 1 flushes edit AND keeps Reveal + editor on slide 1
+    await page.evaluate((sel) => {
+      const store = window.__presentationEditor.getStore();
+      const slide = structuredClone(
+        store.getState().canonicalDeck.presentation.slides[0],
+      );
+      slide.elements[0].content = "# Pending Slide Nav Flush";
+      const ta = document.querySelector(sel);
+      ta.value = JSON.stringify(slide, null, 2);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      window.Reveal.slide(1, 0, -1);
+    }, rawSelector);
+    await page.waitForFunction(
+      () =>
+        window.Reveal.getIndices().h === 1 &&
+        document
+          .querySelector("#companion-editor-drawer [data-editor-raw-textarea]")
+          .value.includes("Inserted Reorder Slide"),
+    );
+    const afterSlideNavFlush = await page.evaluate(() => ({
+      revealIndex: window.Reveal.getIndices().h,
+      activeSlideBtn: document.querySelector(
+        '#companion-editor-drawer [data-editor-slide-select].is-active',
+      )?.dataset?.editorSlideSelect,
+      slide0Heading:
+        window.__presentationEditor.getStore().getState().canonicalDeck
+          .presentation.slides[0].elements[0].content,
+    }));
+    assert.equal(afterSlideNavFlush.revealIndex, 1);
+    assert.equal(afterSlideNavFlush.activeSlideBtn, "1");
+    assert.equal(afterSlideNavFlush.slide0Heading, "# Pending Slide Nav Flush");
+
+    // Return to slide 0 and restore "# Raw JSON Updated" before next checks
+    await page.evaluate(() => window.Reveal.slide(0, 0, -1));
+    await page.waitForFunction(() => window.Reveal.getIndices().h === 0);
+    await page.click('#companion-editor-drawer [data-editor-action="undo"]');
+    await page.waitForFunction(
+      () =>
         document.querySelector(".reveal .slides > section.present h1")
           ?.textContent === "Raw JSON Updated",
     );
