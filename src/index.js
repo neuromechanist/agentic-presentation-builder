@@ -8,15 +8,21 @@ import { parsePresentation } from "./parser/index.js";
 import { renderPresentation } from "./renderer/index.js";
 import {
   exportPresentation,
+  exportPresentationToHtml,
   exportPresentationToPdf,
   exportPresentationToPptx,
+  exportPresentationToVideo,
+  packPresentation,
 } from "./export/index.js";
 import { generateThemeCSS } from "./utils/theme.js";
 
 export {
   exportPresentation,
+  exportPresentationToHtml,
   exportPresentationToPdf,
   exportPresentationToPptx,
+  exportPresentationToVideo,
+  packPresentation,
 };
 
 /**
@@ -79,7 +85,10 @@ export async function loadPresentation(jsonPath) {
 export default {
   buildPresentation,
   exportPresentation,
+  exportPresentationToHtml,
   exportPresentationToPdf,
   exportPresentationToPptx,
+  exportPresentationToVideo,
   loadPresentation,
+  packPresentation,
 };

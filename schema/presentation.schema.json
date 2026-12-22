@@ -216,6 +216,11 @@
           "enum": ["slide", "fade", "convex", "concave", "zoom"],
           "default": "slide"
         },
+        "duration": {
+          "type": "number",
+          "minimum": 0.5,
+          "description": "Optional display duration in seconds for video export (overrides CLI default)"
+        },
         "speakerNotes": {
           "type": "string",
           "description": "Speaker notes for this slide (visible in presenter mode)",
