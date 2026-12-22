@@ -582,6 +582,18 @@ function getPrimarySlidesContainer() {
   return document.querySelector("body > .reveal .slides");
 }
 
+const NON_EDITABLE_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
 /**
  * Determine whether a keyboard event originated inside an editable field.
  */
@@ -599,7 +611,12 @@ function isEditableEventTarget(target) {
     return true;
   }
 
-  if (element.closest?.("input, textarea, select")) {
+  const formControl = element.closest?.("input, textarea, select");
+  if (formControl) {
+    if (formControl.tagName?.toLowerCase() === "input") {
+      const type = (formControl.getAttribute("type") || "text").toLowerCase();
+      return !NON_EDITABLE_INPUT_TYPES.has(type);
+    }
     return true;
   }
 
@@ -625,16 +642,12 @@ function bindGlobalEscapeAndOverviewShortcuts() {
   document.addEventListener(
     "keydown",
     (event) => {
-      if (
-        isEditableEventTarget(event.target) ||
-        event.ctrlKey ||
-        event.metaKey ||
-        event.altKey
-      ) {
+      if (event.ctrlKey || event.metaKey || event.altKey) {
         return;
       }
 
       if (event.key === "Escape") {
+        // Dismiss open overlays even when focus is inside their controls (e.g. Settings inputs)
         const auditOverlay = document.getElementById("layout-audit-overlay");
         if (auditOverlay?.classList.contains("visible")) {
           auditOverlay.classList.remove("visible");
@@ -661,6 +674,10 @@ function bindGlobalEscapeAndOverviewShortcuts() {
           return;
         }
 
+        if (isEditableEventTarget(event.target)) {
+          return;
+        }
+
         if (revealInstance?.isPaused?.()) {
           revealInstance.togglePause(false);
           event.preventDefault();
@@ -678,6 +695,10 @@ function bindGlobalEscapeAndOverviewShortcuts() {
           event.preventDefault();
           event.stopPropagation();
         }
+        return;
+      }
+
+      if (isEditableEventTarget(event.target)) {
         return;
       }
 
@@ -1133,7 +1154,10 @@ function createShortcutsHelp() {
   document.addEventListener(
     "keydown",
     (event) => {
-      if (isEditableEventTarget(event.target)) {
+      if (
+        isEditableEventTarget(event.target) ||
+        document.body.dataset.overviewOpen === "true"
+      ) {
         return;
       }
 
@@ -1266,7 +1290,10 @@ function createSettingsControls(auditControls) {
   });
 
   document.addEventListener("keydown", (event) => {
-    if (isEditableEventTarget(event.target)) {
+    if (
+      isEditableEventTarget(event.target) ||
+      document.body.dataset.overviewOpen === "true"
+    ) {
       return;
     }
 

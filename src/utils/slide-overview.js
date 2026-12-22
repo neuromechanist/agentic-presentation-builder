@@ -195,6 +195,136 @@ export function computeThumbnailScale(
   return scaleX;
 }
 
+const NON_EDITABLE_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+const CSS_NESTED_GROUP_AT_RULES =
+  /^@(media|supports|layer|container|scope|document|starting-style)\b/i;
+
+/**
+ * Rewrite SVG element ID selectors inside inline `<style>` text without
+ * corrupting hex color values inside declaration blocks (e.g. `stroke: #abc`).
+ *
+ * @param {string} cssText
+ * @param {Map<string, string>} idMap
+ * @param {(value: string) => string} replaceUrlRefs
+ * @param {RegExp} styleIdPattern
+ * @returns {string}
+ */
+function rewriteSvgStyleText(cssText, idMap, replaceUrlRefs, styleIdPattern) {
+  const withUrls = replaceUrlRefs(cssText);
+  const blockStack = [];
+  let result = "";
+  let selectorBuffer = "";
+
+  const flushSelectorBuffer = () => {
+    if (!selectorBuffer) {
+      return;
+    }
+    result += selectorBuffer.replace(
+      styleIdPattern,
+      (_, id) => `#${idMap.get(id)}`,
+    );
+    selectorBuffer = "";
+  };
+
+  let i = 0;
+  while (i < withUrls.length) {
+    const inRuleBlock =
+      blockStack.length > 0 && blockStack[blockStack.length - 1] === "rule";
+    const ch = withUrls[i];
+    const next = withUrls[i + 1];
+
+    // Copy CSS comments verbatim
+    if (ch === "/" && next === "*") {
+      const endIdx = withUrls.indexOf("*/", i + 2);
+      const comment =
+        endIdx === -1 ? withUrls.slice(i) : withUrls.slice(i, endIdx + 2);
+      if (inRuleBlock) {
+        result += comment;
+      } else {
+        flushSelectorBuffer();
+        result += comment;
+      }
+      i = endIdx === -1 ? withUrls.length : endIdx + 2;
+      continue;
+    }
+
+    // Copy quoted strings verbatim
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      let j = i + 1;
+      while (j < withUrls.length) {
+        if (withUrls[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (withUrls[j] === quote) {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      const str = withUrls.slice(i, j);
+      if (inRuleBlock) {
+        result += str;
+      } else {
+        flushSelectorBuffer();
+        result += str;
+      }
+      i = j;
+      continue;
+    }
+
+    if (ch === "{") {
+      if (inRuleBlock) {
+        blockStack.push("rule");
+        result += ch;
+      } else {
+        const preamble = selectorBuffer.trim();
+        const isGroupAtRule = CSS_NESTED_GROUP_AT_RULES.test(preamble);
+        flushSelectorBuffer();
+        blockStack.push(isGroupAtRule ? "at-group" : "rule");
+        result += ch;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "}") {
+      if (!inRuleBlock) {
+        flushSelectorBuffer();
+      }
+      blockStack.pop();
+      result += ch;
+      i += 1;
+      continue;
+    }
+
+    if (inRuleBlock) {
+      result += ch;
+    } else if (ch === ";") {
+      flushSelectorBuffer();
+      result += ch;
+    } else {
+      selectorBuffer += ch;
+    }
+
+    i += 1;
+  }
+
+  flushSelectorBuffer();
+  return result;
+}
 /**
  * Escape a string for safe inclusion in a regular expression.
  * @param {string} value
@@ -330,10 +460,11 @@ export function namespaceSvgIds(root, prefix) {
     if (node.tagName && node.tagName.toLowerCase() === "style") {
       const cssText = node.textContent || "";
       if (cssText) {
-        const withUrls = replaceUrlRefs(cssText);
-        const rewritten = withUrls.replace(
+        const rewritten = rewriteSvgStyleText(
+          cssText,
+          idMap,
+          replaceUrlRefs,
           styleIdPattern,
-          (_, id) => `#${idMap.get(id)}`,
         );
         if (rewritten !== cssText) {
           node.textContent = rewritten;
@@ -431,7 +562,12 @@ function isEditableTarget(target) {
     return true;
   }
 
-  if (element.closest?.("input, textarea, select")) {
+  const formControl = element.closest?.("input, textarea, select");
+  if (formControl) {
+    if (formControl.tagName?.toLowerCase() === "input") {
+      const type = (formControl.getAttribute("type") || "text").toLowerCase();
+      return !NON_EDITABLE_INPUT_TYPES.has(type);
+    }
     return true;
   }
 
@@ -486,37 +622,29 @@ function cloneSlideSectionForOverview(sourceSection, index) {
     if (img) {
       img.loading = "eager";
       img.setAttribute("loading", "eager");
-      if (
-        !wasResponsiveSized ||
-        img.style.width === "160px" ||
-        img.style.height === "180px"
-      ) {
+      if (!wasResponsiveSized) {
         img.style.removeProperty("width");
         img.style.removeProperty("height");
       }
     }
 
-    if (frame) {
-      const hasCorruptSize =
-        frame.style.width === "160px" || frame.style.height === "180px";
-      if (!wasResponsiveSized || hasCorruptSize) {
-        const requestedWidth = frame.dataset.requestedWidth;
-        const requestedHeight = frame.dataset.requestedHeight;
+    if (frame && !wasResponsiveSized) {
+      const requestedWidth = frame.dataset.requestedWidth;
+      const requestedHeight = frame.dataset.requestedHeight;
 
-        if (requestedWidth && requestedWidth !== "auto") {
-          frame.style.width = requestedWidth;
-        } else {
-          frame.style.removeProperty("width");
-        }
-
-        if (requestedHeight && requestedHeight !== "auto") {
-          frame.style.height = requestedHeight;
-        } else {
-          frame.style.removeProperty("height");
-        }
-
-        frame.style.removeProperty("--image-frame-max-height");
+      if (requestedWidth && requestedWidth !== "auto") {
+        frame.style.width = requestedWidth;
+      } else {
+        frame.style.removeProperty("width");
       }
+
+      if (requestedHeight && requestedHeight !== "auto") {
+        frame.style.height = requestedHeight;
+      } else {
+        frame.style.removeProperty("height");
+      }
+
+      frame.style.removeProperty("--image-frame-max-height");
     }
   });
 
@@ -615,6 +743,36 @@ export function createSlideOverview({
   let resizeObserver = null;
   let scaleFrameId = null;
   let previouslyFocusedElement = null;
+  let inertedSiblings = [];
+
+  function applyBackgroundInert() {
+    inertedSiblings = [];
+    Array.from(document.body.children).forEach((child) => {
+      if (child === overlay) {
+        return;
+      }
+      const tag = child.tagName?.toLowerCase();
+      if (
+        tag === "script" ||
+        tag === "style" ||
+        tag === "link" ||
+        tag === "template"
+      ) {
+        return;
+      }
+      if (!child.inert) {
+        child.inert = true;
+        inertedSiblings.push(child);
+      }
+    });
+  }
+
+  function restoreBackgroundInert() {
+    inertedSiblings.forEach((child) => {
+      child.inert = false;
+    });
+    inertedSiblings = [];
+  }
 
   function getRevealElement() {
     return (
@@ -730,6 +888,9 @@ export function createSlideOverview({
 
       const stage = document.createElement("div");
       stage.className = "overview-thumb-stage reveal";
+      stage.inert = true;
+      stage.setAttribute("inert", "");
+      stage.setAttribute("aria-hidden", "true");
       stage.style.width = `${slideWidth}px`;
       stage.style.height = `${slideHeight}px`;
       stage.style.setProperty("--overview-slide-width", `${slideWidth}px`);
@@ -788,28 +949,51 @@ export function createSlideOverview({
 
     const key = event.key;
 
+    if (key === "Tab") {
+      const focusables = [closeButton, ...getCards()].filter(Boolean);
+      if (focusables.length > 0) {
+        const currentIdx = focusables.indexOf(document.activeElement);
+        if (event.shiftKey) {
+          if (currentIdx <= 0) {
+            event.preventDefault();
+            event.stopPropagation();
+            focusables[focusables.length - 1].focus();
+          }
+        } else if (currentIdx === focusables.length - 1 || currentIdx === -1) {
+          event.preventDefault();
+          event.stopPropagation();
+          focusables[0].focus();
+        }
+      }
+      return;
+    }
+
     if (key === "Escape" || key.toLowerCase() === "o") {
       event.preventDefault();
       event.stopPropagation();
+      event.stopImmediatePropagation();
       close();
       return;
     }
 
     const cards = getCards();
-    if (cards.length === 0) {
-      return;
-    }
-
-    const activeCard = document.activeElement?.closest?.(".overview-card");
-    const activeIndex = activeCard ? cards.indexOf(activeCard) : -1;
 
     if (key === "Enter" || key === " ") {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+
       if (document.activeElement === closeButton) {
+        close();
         return;
       }
 
-      event.preventDefault();
-      event.stopPropagation();
+      if (cards.length === 0) {
+        return;
+      }
+
+      const activeCard = document.activeElement?.closest?.(".overview-card");
+      const activeIndex = activeCard ? cards.indexOf(activeCard) : -1;
       const targetIndex =
         activeIndex >= 0
           ? activeIndex
@@ -818,65 +1002,56 @@ export function createSlideOverview({
       return;
     }
 
-    let nextIndex = null;
-    const baseIndex =
-      activeIndex >= 0
-        ? activeIndex
-        : Math.max(0, reveal?.getIndices?.()?.h ?? 0);
+    if (cards.length > 0) {
+      const activeCard = document.activeElement?.closest?.(".overview-card");
+      const activeIndex = activeCard ? cards.indexOf(activeCard) : -1;
+      const baseIndex =
+        activeIndex >= 0
+          ? activeIndex
+          : Math.max(0, reveal?.getIndices?.()?.h ?? 0);
+      let nextIndex = null;
 
-    switch (key) {
-      case "ArrowRight":
-        nextIndex = Math.min(cards.length - 1, baseIndex + 1);
-        break;
-      case "ArrowLeft":
-        nextIndex = Math.max(0, baseIndex - 1);
-        break;
-      case "ArrowDown": {
-        const columns = computeGridColumnCount(cards);
-        nextIndex = Math.min(cards.length - 1, baseIndex + columns);
-        break;
-      }
-      case "ArrowUp": {
-        const columns = computeGridColumnCount(cards);
-        nextIndex = Math.max(0, baseIndex - columns);
-        break;
-      }
-      case "Home":
-        nextIndex = 0;
-        break;
-      case "End":
-        nextIndex = cards.length - 1;
-        break;
-      default:
-        // Prevent presentation navigation keys (e.g. PageUp/PageDown/N/P/B)
-        // from mutating the hidden Reveal deck while overview is open.
-        if (
-          [
-            "PageUp",
-            "PageDown",
-            "b",
-            "B",
-            ".",
-            "n",
-            "N",
-            "h",
-            "j",
-            "k",
-            "l",
-          ].includes(key)
-        ) {
-          event.preventDefault();
-          event.stopPropagation();
+      switch (key) {
+        case "ArrowRight":
+          nextIndex = Math.min(cards.length - 1, baseIndex + 1);
+          break;
+        case "ArrowLeft":
+          nextIndex = Math.max(0, baseIndex - 1);
+          break;
+        case "ArrowDown": {
+          const columns = computeGridColumnCount(cards);
+          nextIndex = Math.min(cards.length - 1, baseIndex + columns);
+          break;
         }
+        case "ArrowUp": {
+          const columns = computeGridColumnCount(cards);
+          nextIndex = Math.max(0, baseIndex - columns);
+          break;
+        }
+        case "Home":
+          nextIndex = 0;
+          break;
+        case "End":
+          nextIndex = cards.length - 1;
+          break;
+        default:
+          break;
+      }
+
+      if (nextIndex !== null && cards[nextIndex]) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        cards[nextIndex].focus();
+        cards[nextIndex].scrollIntoView({ block: "nearest" });
         return;
+      }
     }
 
-    if (nextIndex !== null && cards[nextIndex]) {
-      event.preventDefault();
-      event.stopPropagation();
-      cards[nextIndex].focus();
-      cards[nextIndex].scrollIntoView({ block: "nearest" });
-    }
+    // Default-deny: block all other unmodified keys from leaking to Reveal or app shortcuts
+    event.preventDefault();
+    event.stopPropagation();
+    event.stopImmediatePropagation();
   }
 
   function handleWindowResize() {
@@ -891,33 +1066,50 @@ export function createSlideOverview({
     }
 
     previouslyFocusedElement = document.activeElement;
-    openState = true;
-    document.body.dataset.overviewOpen = "true";
+    let built;
 
-    const { cards, currentIndex } = buildCards();
-
-    overlay.classList.add("visible");
-    overlay.setAttribute("aria-hidden", "false");
-
-    updateThumbnailScales();
-    scheduleScaleUpdate();
-
-    if (typeof ResizeObserver === "function") {
-      resizeObserver = new ResizeObserver(() => {
-        if (openState) {
-          updateThumbnailScales();
-        }
-      });
-      resizeObserver.observe(grid);
+    try {
+      built = buildCards();
+    } catch (error) {
+      grid.innerHTML = "";
+      previouslyFocusedElement = null;
+      throw error;
     }
 
-    window.addEventListener("resize", handleWindowResize);
-    document.addEventListener("keydown", handleKeydown, true);
+    const { cards, currentIndex } = built;
 
-    const currentCard = cards[currentIndex] || cards[0] || null;
-    if (currentCard) {
-      currentCard.scrollIntoView({ block: "nearest" });
-      currentCard.focus({ preventScroll: true });
+    try {
+      openState = true;
+      document.body.dataset.overviewOpen = "true";
+
+      applyBackgroundInert();
+
+      overlay.classList.add("visible");
+      overlay.setAttribute("aria-hidden", "false");
+
+      updateThumbnailScales();
+      scheduleScaleUpdate();
+
+      if (typeof ResizeObserver === "function") {
+        resizeObserver = new ResizeObserver(() => {
+          if (openState) {
+            updateThumbnailScales();
+          }
+        });
+        resizeObserver.observe(grid);
+      }
+
+      window.addEventListener("resize", handleWindowResize);
+      document.addEventListener("keydown", handleKeydown, true);
+
+      const currentCard = cards[currentIndex] || cards[0] || null;
+      if (currentCard) {
+        currentCard.scrollIntoView({ block: "nearest" });
+        currentCard.focus({ preventScroll: true });
+      }
+    } catch (error) {
+      close({ restoreFocus: false });
+      throw error;
     }
 
     const revealElement = getRevealElement();
@@ -957,6 +1149,8 @@ export function createSlideOverview({
     overlay.setAttribute("aria-hidden", "true");
     grid.innerHTML = "";
     delete document.body.dataset.overviewOpen;
+
+    restoreBackgroundInert();
 
     if (
       restoreFocus &&

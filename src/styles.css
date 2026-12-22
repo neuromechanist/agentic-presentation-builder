@@ -904,13 +904,16 @@ hr {
   pointer-events: none;
   transition:
     opacity 0.18s ease,
-    visibility 0.18s ease;
+    visibility 0s linear 0.18s;
 }
 
 #slide-overview-overlay.visible {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
+  transition:
+    opacity 0.18s ease,
+    visibility 0s;
 }
 
 .overview-header {
