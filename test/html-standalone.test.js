@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -22,7 +23,7 @@ try {
   chromeExecutablePath = null;
 }
 
-test("exportPresentationToHtml exports examples/hello-world.json as a single offline HTML file", async () => {
+test("exportPresentationToHtml exports examples/hello-world.json as a single offline HTML file with valid CSP", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "apb-html-hello-"));
   const outputPath = join(tempDir, "hello-world.html");
 
@@ -50,17 +51,41 @@ test("exportPresentationToHtml exports examples/hello-world.json as a single off
     assert.equal(embeddedDeck.presentation.metadata.title, "Hello World");
     assert.equal(embeddedDeck.presentation.slides.length, 3);
 
-    // Zero external scripts, module scripts, or external stylesheets
+    // Zero external scripts, module scripts, external links, or CSS @import
+    assert.equal(document.querySelectorAll("script[src]").length, 0);
+    assert.equal(document.querySelectorAll("link[href]").length, 0);
     assert.doesNotMatch(html, /<script\b[^>]*\bsrc=/i);
     assert.doesNotMatch(html, /<script\b[^>]*\btype=["']module["']/i);
-    assert.doesNotMatch(html, /<link\b[^>]*\brel=["']stylesheet["'][^>]*\bhref=/i);
-    assert.doesNotMatch(html, /<link\b[^>]*\bhref=[^>]*\brel=["']stylesheet["']/i);
+    assert.doesNotMatch(html, /<link\b[^>]*\bhref=/i);
+    const styleText = Array.from(document.querySelectorAll("style"))
+      .map((el) => el.textContent || "")
+      .join("\n");
+    assert.doesNotMatch(styleText, /@import\b/i);
+
+    // Verify CSP meta tag matches SHA-256 hash of inline runtime script
+    const cspMeta = document.querySelector(
+      'meta[http-equiv="Content-Security-Policy"]',
+    );
+    assert.ok(cspMeta, "Expected CSP meta tag");
+    const cspContent = cspMeta.getAttribute("content") || "";
+    const runtimeScriptEl = Array.from(document.querySelectorAll("script")).find(
+      (el) => el.id !== "apb-deck-data",
+    );
+    assert.ok(runtimeScriptEl, "Expected inline runtime script");
+    const expectedHash = createHash("sha256")
+      .update(runtimeScriptEl.textContent, "utf-8")
+      .digest("base64");
+    assert.match(cspContent, /default-src 'none'/);
+    assert.ok(
+      cspContent.includes(`script-src 'sha256-${expectedHash}'`),
+      "CSP script-src must include exact SHA-256 hash of runtime script",
+    );
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
 });
 
-test("exportPresentationToHtml inlines local images in examples/image-demo.json as base64 data URIs", async () => {
+test("exportPresentationToHtml inlines all 5 local images in examples/image-demo.json as base64 data URIs", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "apb-html-images-"));
   const outputPath = join(tempDir, "image-demo.html");
 
@@ -74,9 +99,11 @@ test("exportPresentationToHtml inlines local images in examples/image-demo.json 
 
     const html = await readFile(outputPath, "utf-8");
     const dom = new JSDOM(html);
-    const images = Array.from(dom.window.document.querySelectorAll("#apb-slides img"));
+    const images = Array.from(
+      dom.window.document.querySelectorAll("#apb-slides img"),
+    );
 
-    assert.ok(images.length >= 4, "Expected at least 4 slide images");
+    assert.equal(images.length, 5, "Expected exact 5 slide images in image-demo.json");
     for (const img of images) {
       const src = img.getAttribute("src") || "";
       assert.match(
@@ -120,7 +147,9 @@ test("exportPresentationToHtml renders KaTeX math with WOFF2-only fonts and stay
     );
 
     // Prism syntax highlighting rendered for fenced ```js code block
-    const tokenNodes = document.querySelectorAll("#apb-slides code.language-js .token");
+    const tokenNodes = document.querySelectorAll(
+      "#apb-slides code.language-js .token",
+    );
     assert.ok(tokenNodes.length > 0, "Expected Prism syntax highlighting tokens");
 
     // Inlined WOFF2 fonts ONLY — zero .woff, .ttf, or relative fonts/ URLs
@@ -173,7 +202,6 @@ test("buildStandaloneHtml safely escapes </script><script>alert(1)</script> in s
     baseDir: REPO_ROOT,
   });
 
-  // Verify the raw </script><script> sequence cannot break out of #apb-deck-data
   const dom = new JSDOM(html);
   const { document } = dom.window;
 
@@ -203,18 +231,20 @@ test("buildStandaloneHtml safely escapes </script><script>alert(1)</script> in s
   );
 });
 
-test("buildStandaloneHtml renders all KaTeX delimiter forms and skips math inside code elements", async () => {
+test("buildStandaloneHtml strips speakerNotes from slide DOM and #apb-deck-data and renders all KaTeX delimiters", async () => {
+  const secretNote = "CONFIDENTIAL_SPEAKER_NOTE_987654";
   const presentationData = {
     presentation: {
       metadata: {
-        title: "Delimiter Test",
+        title: "Delimiter and Privacy Test",
         theme: "default",
+        controls: { showNotes: true },
       },
       slides: [
         {
           id: "math-delimiters",
           layout: "single-column",
-          speakerNotes: "Private note with $a+b$ should stay hidden",
+          speakerNotes: `${secretNote} with $a+b$`,
           elements: [
             {
               type: "text",
@@ -232,8 +262,19 @@ test("buildStandaloneHtml renders all KaTeX delimiter forms and skips math insid
     baseDir: REPO_ROOT,
   });
 
+  assert.ok(
+    !html.includes(secretNote),
+    "Exported standalone HTML must never include speakerNotes text",
+  );
+
   const dom = new JSDOM(html);
   const { document } = dom.window;
+
+  assert.equal(document.querySelectorAll("aside.notes").length, 0);
+  const embedded = JSON.parse(
+    document.getElementById("apb-deck-data").textContent,
+  );
+  assert.equal(embedded.presentation.slides[0].speakerNotes, undefined);
 
   const katexInContent = document.querySelectorAll(".slide-content .katex");
   assert.equal(katexInContent.length, 4);
@@ -241,29 +282,29 @@ test("buildStandaloneHtml renders all KaTeX delimiter forms and skips math insid
   const inlineCode = document.querySelector(".slide-content code");
   assert.equal(inlineCode?.textContent, "$not_math$");
   assert.equal(inlineCode?.querySelector(".katex"), null);
-
-  // Speaker notes must not be rendered visibly on the canvas
-  assert.match(html, /\.reveal\s+aside\.notes[\s\S]*?display:\s*none\s*!important/);
 });
 
-test("buildStandaloneHtml handles local branding, backgrounds, remote URLs, and missing local asset warnings", async () => {
+test("buildStandaloneHtml restricts local asset inlining to image extensions and warns on outside-baseDir or missing files", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "apb-html-assets-"));
-  const localSvgPath = join(tempDir, "logo.svg");
-  const localBgPath = join(tempDir, "bg.png");
+  const deckDir = join(tempDir, "deck");
+  const localSvgPath = join(deckDir, "logo.svg");
+  const localBgPath = join(deckDir, "bg.png");
+  const outsideImgPath = join(tempDir, "outside.png");
+  const secretTextPath = join(tempDir, "secret.json");
 
   try {
+    await mkdir(deckDir, { recursive: true });
     await writeFile(
       localSvgPath,
       '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>',
     );
-    // 1x1 transparent PNG
-    await writeFile(
-      localBgPath,
-      Buffer.from(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
-        "base64",
-      ),
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+      "base64",
     );
+    await writeFile(localBgPath, tinyPng);
+    await writeFile(outsideImgPath, tinyPng);
+    await writeFile(secretTextPath, '{"secret":"DO_NOT_INLINE"}');
 
     const presentationData = {
       presentation: {
@@ -293,6 +334,16 @@ test("buildStandaloneHtml handles local branding, backgrounds, remote URLs, and 
                 src: "./missing-image.png",
                 alt: "Missing local image",
               },
+              {
+                type: "image",
+                src: "../secret.json",
+                alt: "Disallowed non-image path",
+              },
+              {
+                type: "image",
+                src: "../outside.png",
+                alt: "Outside baseDir valid image",
+              },
             ],
           },
           {
@@ -312,21 +363,36 @@ test("buildStandaloneHtml handles local branding, backgrounds, remote URLs, and 
 
     const { html, warnings } = await buildStandaloneHtml({
       presentationData,
-      baseDir: tempDir,
+      baseDir: deckDir,
     });
 
-    assert.equal(warnings.length, 1);
-    assert.match(warnings[0], /missing-image\.png/);
+    assert.ok(
+      warnings.some((w) => w.includes("missing-image.png")),
+      "Expected warning for missing local image",
+    );
+    assert.ok(
+      warnings.some(
+        (w) => w.includes("secret.json") && /non-image/i.test(w),
+      ),
+      "Expected warning refusing non-image file",
+    );
+    assert.ok(
+      warnings.some(
+        (w) => w.includes("outside.png") && /outside presentation directory/i.test(w),
+      ),
+      "Expected warning when local asset resolves outside baseDir",
+    );
+    assert.ok(
+      !html.includes(Buffer.from('{"secret":"DO_NOT_INLINE"}').toString("base64")),
+      "Non-image file contents must never be base64-inlined",
+    );
 
     const dom = new JSDOM(html);
     const { document } = dom.window;
 
     const brandImg = document.querySelector(".slide-brand img");
     assert.ok(brandImg);
-    assert.match(
-      brandImg.getAttribute("src"),
-      /^data:image\/svg\+xml;base64,/,
-    );
+    assert.match(brandImg.getAttribute("src"), /^data:image\/svg\+xml;base64,/);
 
     const sections = document.querySelectorAll("#apb-slides > section");
     assert.match(
@@ -341,21 +407,26 @@ test("buildStandaloneHtml handles local branding, backgrounds, remote URLs, and 
       "https://example.com/remote.png",
     );
     assert.equal(slideImages[1].getAttribute("src"), "./missing-image.png");
+    assert.equal(slideImages[2].getAttribute("src"), "../secret.json");
+    assert.match(
+      slideImages[3].getAttribute("src"),
+      /^data:image\/png;base64,/,
+    );
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
 });
 
-test("buildStandaloneHtml embeds provided Mermaid SVGs and falls back gracefully when unavailable", async () => {
+test("buildStandaloneHtml sanitizes and namespaces Mermaid SVGs and falls back gracefully when unavailable", async () => {
   const presentationData = {
     presentation: {
       metadata: {
-        title: "Mermaid Test",
+        title: "Mermaid Security & Namespacing Test",
         theme: "default",
       },
       slides: [
         {
-          id: "mermaid-slide",
+          id: "mermaid-slide-1",
           layout: "single-column",
           elements: [
             {
@@ -364,24 +435,73 @@ test("buildStandaloneHtml embeds provided Mermaid SVGs and falls back gracefully
             },
           ],
         },
+        {
+          id: "mermaid-slide-2",
+          layout: "single-column",
+          elements: [
+            {
+              type: "mermaid",
+              diagram: "sequenceDiagram\n  Alice->>Bob: Hi",
+            },
+          ],
+        },
       ],
     },
   };
 
+  const dirtySvg =
+    '<svg id="m1" onload="alert(1)" width="200" height="100" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">' +
+    "<style>#m1 .edge { stroke: #abc; }</style>" +
+    "<defs><marker id=\"arrowhead\"><path d=\"M0,0 L10,5 L0,10 Z\"/></marker></defs>" +
+    "<script>alert(2)</script>" +
+    '<a href="javascript:alert(3)" xlink:href="vbscript:msgbox(1)"><rect onclick="alert(4)" width="200" height="100" marker-end="url(#arrowhead)"/></a>' +
+    "</svg>";
+
   const withSvg = await buildStandaloneHtml({
     presentationData,
     baseDir: REPO_ROOT,
-    mermaidSvgs: [
-      '<svg id="m1" width="200" height="100" xmlns="http://www.w3.org/2000/svg"><rect width="200" height="100"/></svg>',
-    ],
+    mermaidSvgs: [dirtySvg, dirtySvg],
   });
 
   const domWithSvg = new JSDOM(withSvg.html);
-  const embeddedSvg = domWithSvg.window.document.querySelector(".mermaid-frame svg");
-  assert.ok(embeddedSvg, "Expected embedded Mermaid SVG");
-  assert.equal(embeddedSvg.getAttribute("viewBox"), "0 0 200 100");
+  const { document: docSvg } = domWithSvg.window;
+  const svgs = Array.from(docSvg.querySelectorAll(".mermaid-frame svg"));
+  assert.equal(svgs.length, 2);
   assert.equal(withSvg.warnings.length, 0);
 
+  // Sanitization assertions
+  assert.equal(docSvg.querySelectorAll(".mermaid-frame script").length, 0);
+  for (const svg of svgs) {
+    assert.equal(svg.getAttribute("onload"), null);
+    assert.equal(svg.getAttribute("viewBox"), "0 0 200 100");
+    assert.equal(svg.querySelector("rect")?.getAttribute("onclick"), null);
+    assert.equal(svg.querySelector("a")?.getAttribute("href"), null);
+    assert.equal(svg.querySelector("a")?.getAttribute("xlink:href"), null);
+  }
+
+  // Build-time SVG ID namespacing assertions (no duplicate IDs across slides)
+  const allSvgIds = Array.from(docSvg.querySelectorAll(".mermaid-frame [id]")).map(
+    (el) => el.getAttribute("id"),
+  );
+  assert.equal(
+    new Set(allSvgIds).size,
+    allSvgIds.length,
+    `Expected unique namespaced SVG IDs, found duplicates: ${allSvgIds.join(", ")}`,
+  );
+  assert.ok(allSvgIds.includes("mmd-s0-d0-arrowhead"));
+  assert.ok(allSvgIds.includes("mmd-s1-d0-arrowhead"));
+  assert.equal(
+    svgs[0].querySelector("rect")?.getAttribute("marker-end"),
+    "url(#mmd-s0-d0-arrowhead)",
+  );
+  assert.equal(
+    svgs[1].querySelector("rect")?.getAttribute("marker-end"),
+    "url(#mmd-s1-d0-arrowhead)",
+  );
+  assert.match(svgs[0].querySelector("style")?.textContent || "", /#mmd-s0-d0-m1\b/);
+  assert.match(svgs[0].querySelector("style")?.textContent || "", /stroke:\s*#abc/);
+
+  // Fallback path without SVGs
   const withoutSvg = await buildStandaloneHtml({
     presentationData,
     baseDir: REPO_ROOT,
@@ -389,13 +509,139 @@ test("buildStandaloneHtml embeds provided Mermaid SVGs and falls back gracefully
   });
 
   const domFallback = new JSDOM(withoutSvg.html);
-  const fallbackPre = domFallback.window.document.querySelector(
+  const fallbackPres = domFallback.window.document.querySelectorAll(
     ".mermaid-frame pre.mermaid-fallback",
   );
-  assert.ok(fallbackPre, "Expected .mermaid-fallback pre block");
-  assert.match(fallbackPre.textContent, /A\[Start\] --> B\[End\]/);
+  assert.equal(fallbackPres.length, 2);
+  assert.match(fallbackPres[0].textContent, /A\[Start\] --> B\[End\]/);
   assert.ok(withoutSvg.warnings.length >= 1);
 });
+
+test("exportPresentationToHtml falls back to .mermaid-fallback with warning when chromePath does not exist", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "apb-html-mermaid-fallback-"));
+  const deckPath = join(tempDir, "mermaid-deck.json");
+  const outputPath = join(tempDir, "mermaid-deck.html");
+
+  try {
+    await writeFile(
+      deckPath,
+      JSON.stringify({
+        presentation: {
+          metadata: { title: "Mermaid Fallback", theme: "default" },
+          slides: [
+            {
+              id: "s1",
+              layout: "single-column",
+              elements: [
+                { type: "mermaid", diagram: "graph TD\n  X --> Y" },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    const result = await exportPresentationToHtml({
+      presentationPath: deckPath,
+      outputPath,
+      chromePath: "/nonexistent-chrome-binary-for-test",
+    });
+
+    assert.ok(
+      result.warnings.length >= 1,
+      "Expected warning when Chrome is unavailable",
+    );
+    assert.ok(
+      result.warnings.some((w) => /Chrome unavailable|fallback/i.test(w)),
+    );
+
+    const html = await readFile(outputPath, "utf-8");
+    const dom = new JSDOM(html);
+    const fallback = dom.window.document.querySelector(
+      ".mermaid-frame pre.mermaid-fallback",
+    );
+    assert.ok(fallback, "Expected .mermaid-fallback block");
+    assert.match(fallback.textContent, /X --> Y/);
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
+});
+
+test(
+  "exportPresentationToHtml captures multi-diagram Mermaid SVGs via headless Chrome with unique SVG IDs",
+  { skip: !chromeExecutablePath && "No local Chrome executable found" },
+  async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "apb-html-mermaid-chrome-"));
+    const deckPath = join(tempDir, "two-mermaid.json");
+    const outputPath = join(tempDir, "two-mermaid.html");
+
+    try {
+      await writeFile(
+        deckPath,
+        JSON.stringify({
+          presentation: {
+            metadata: { title: "Two Mermaid Diagrams", theme: "default" },
+            slides: [
+              {
+                id: "seq-1",
+                layout: "single-column",
+                elements: [
+                  {
+                    type: "mermaid",
+                    diagram: "sequenceDiagram\n  Alice->>Bob: Request 1",
+                  },
+                ],
+              },
+              {
+                id: "seq-2",
+                layout: "single-column",
+                elements: [
+                  {
+                    type: "mermaid",
+                    diagram: "sequenceDiagram\n  Bob-->>Alice: Response 2",
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+
+      const result = await exportPresentationToHtml({
+        presentationPath: deckPath,
+        outputPath,
+        chromePath: chromeExecutablePath,
+      });
+
+      assert.deepEqual(result.warnings, []);
+      const html = await readFile(outputPath, "utf-8");
+      const dom = new JSDOM(html);
+      const { document } = dom.window;
+
+      const svgs = document.querySelectorAll(".mermaid-frame svg");
+      assert.equal(svgs.length, 2, "Expected 2 rendered Mermaid SVG diagrams");
+      assert.equal(
+        document.querySelectorAll(".mermaid-fallback").length,
+        0,
+        "Expected zero Mermaid fallbacks",
+      );
+
+      const svgIds = Array.from(
+        document.querySelectorAll(".mermaid-frame svg, .mermaid-frame svg [id]"),
+      )
+        .map((el) => el.getAttribute("id"))
+        .filter(Boolean);
+      assert.ok(svgIds.length > 0, "Expected SVG IDs inside Mermaid diagrams");
+      assert.equal(
+        new Set(svgIds).size,
+        svgIds.length,
+        "Expected zero duplicate SVG IDs across rendered Mermaid diagrams",
+      );
+    } finally {
+      await rm(tempDir, { force: true, recursive: true });
+    }
+  },
+);
 
 test("buildStandaloneHtml throws structured validationResult error on invalid deck", async () => {
   await assert.rejects(
@@ -411,12 +657,14 @@ test("buildStandaloneHtml throws structured validationResult error on invalid de
 });
 
 test(
-  "browser file:// integration: standalone hello-world.html loads offline with zero errors, navigates slides, and opens Overview Grid",
+  "browser file:// integration: standalone HTML loads offline under CSP with zero errors, navigates slides/fragments, and renders scaled Overview Grid",
   { skip: !chromeExecutablePath && "No local Chrome executable found" },
   async () => {
     const tempDir = await mkdtemp(join(tmpdir(), "apb-html-browser-"));
     const helloPath = join(tempDir, "hello-world.html");
     const mathPath = join(tempDir, "markdown-math-demo.html");
+    const fragDeckPath = join(tempDir, "frag-notes-deck.json");
+    const fragHtmlPath = join(tempDir, "frag-notes-deck.html");
     let browser = null;
 
     try {
@@ -428,121 +676,6 @@ test(
         presentationPath: resolve(REPO_ROOT, "examples/markdown-math-demo.json"),
         outputPath: mathPath,
       });
-
-      browser = await puppeteer.launch({
-        args: ["--disable-dev-shm-usage", "--hide-scrollbars"],
-        executablePath: chromeExecutablePath,
-        headless: true,
-      });
-
-      const page = await browser.newPage();
-      await page.setViewport({ width: 1280, height: 720 });
-
-      const pageErrors = [];
-      const consoleErrors = [];
-      const failedRequests = [];
-      const externalRequests = [];
-
-      page.on("pageerror", (err) => pageErrors.push(err.message));
-      page.on("console", (msg) => {
-        if (msg.type() === "error") {
-          consoleErrors.push(msg.text());
-        }
-      });
-      page.on("requestfailed", (req) => {
-        failedRequests.push(`${req.url()} (${req.failure()?.errorText})`);
-      });
-      page.on("request", (req) => {
-        const url = req.url();
-        if (!url.startsWith("file://") && !url.startsWith("data:")) {
-          externalRequests.push(url);
-        }
-      });
-
-      await page.goto(pathToFileURL(helloPath).toString(), {
-        waitUntil: "load",
-      });
-
-      // Verify initial slide 0
-      const initialState = await page.evaluate(() => {
-        const present = document.querySelector("#apb-slides > section.present");
-        return {
-          total: document.querySelectorAll("#apb-slides > section").length,
-          presentText: present?.textContent?.trim() || "",
-          index: window.__apbStandalone?.getCurrentIndex?.(),
-        };
-      });
-      assert.equal(initialState.total, 3);
-      assert.equal(initialState.index, 0);
-      assert.match(initialState.presentText, /Hello World/);
-
-      // Press ArrowRight -> advances to slide 1
-      await page.keyboard.press("ArrowRight");
-      const afterArrowRight = await page.evaluate(() => {
-        const present = document.querySelector("#apb-slides > section.present");
-        return {
-          index: window.__apbStandalone?.getCurrentIndex?.(),
-          hash: window.location.hash,
-          presentText: present?.textContent?.trim() || "",
-        };
-      });
-      assert.equal(afterArrowRight.index, 1);
-      assert.equal(afterArrowRight.hash, "#/1");
-      assert.match(afterArrowRight.presentText, /What is This\?/);
-
-      // Press Escape -> opens Overview Grid with 3 visible thumbnails
-      await page.keyboard.press("Escape");
-      const overviewState = await page.evaluate(() => {
-        const overlay = document.getElementById("slide-overview-overlay");
-        const cards = Array.from(document.querySelectorAll(".overview-card"));
-        const visibleCards = cards.filter((card) => {
-          const rect = card.getBoundingClientRect();
-          return rect.width > 0 && rect.height > 0;
-        });
-        return {
-          overlayVisible: overlay?.classList.contains("visible") || false,
-          cardCount: cards.length,
-          visibleCardCount: visibleCards.length,
-          currentCardIndex: cards.findIndex((c) =>
-            c.classList.contains("is-current"),
-          ),
-        };
-      });
-      assert.equal(overviewState.overlayVisible, true);
-      assert.equal(overviewState.cardCount, 3);
-      assert.equal(overviewState.visibleCardCount, 3);
-      assert.equal(overviewState.currentCardIndex, 1);
-
-      // Click 3rd card -> jumps to slide 2 and closes Overview Grid
-      await page.click('.overview-card[data-slide-index="2"]');
-      const afterOverviewSelect = await page.evaluate(() => {
-        const overlay = document.getElementById("slide-overview-overlay");
-        const present = document.querySelector("#apb-slides > section.present");
-        return {
-          overlayVisible: overlay?.classList.contains("visible") || false,
-          index: window.__apbStandalone?.getCurrentIndex?.(),
-          presentText: present?.textContent?.trim() || "",
-        };
-      });
-      assert.equal(afterOverviewSelect.overlayVisible, false);
-      assert.equal(afterOverviewSelect.index, 2);
-      assert.match(afterOverviewSelect.presentText, /Thank You!/);
-
-      // Also open markdown-math-demo.html over file:// and verify KaTeX renders with zero errors
-      await page.goto(pathToFileURL(mathPath).toString(), {
-        waitUntil: "load",
-      });
-      await page.keyboard.press("ArrowRight");
-      const mathCheck = await page.evaluate(() => {
-        const present = document.querySelector("#apb-slides > section.present");
-        const katexCount = present?.querySelectorAll(".katex").length || 0;
-        return { katexCount };
-      });
-      assert.ok(mathCheck.katexCount >= 2, "Expected KaTeX math on slide 2");
-
-      // Also verify fragments, speaker notes hiding, and blackout over file://
-      const fragDeckPath = join(tempDir, "frag-notes-deck.json");
-      const fragHtmlPath = join(tempDir, "frag-notes-deck.html");
       await writeFile(
         fragDeckPath,
         JSON.stringify({
@@ -581,21 +714,161 @@ test(
         outputPath: fragHtmlPath,
       });
 
-      await page.goto(pathToFileURL(fragHtmlPath).toString(), {
-        waitUntil: "load",
+      browser = await puppeteer.launch({
+        args: ["--disable-dev-shm-usage", "--hide-scrollbars"],
+        executablePath: chromeExecutablePath,
+        headless: true,
       });
+
+      const page = await browser.newPage();
+      await page.setViewport({ width: 1280, height: 720 });
+
+      const pageErrors = [];
+      const consoleErrors = [];
+      const failedRequests = [];
+      const unexpectedRequests = [];
+      let allowedDocUrl = pathToFileURL(helloPath).toString();
+
+      page.on("pageerror", (err) => pageErrors.push(err.message));
+      page.on("console", (msg) => {
+        if (msg.type() === "error") {
+          consoleErrors.push(msg.text());
+        }
+      });
+      page.on("requestfailed", (req) => {
+        failedRequests.push(`${req.url()} (${req.failure()?.errorText})`);
+      });
+      page.on("request", (req) => {
+        const url = req.url();
+        const baseUrl = url.split("#")[0];
+        if (baseUrl !== allowedDocUrl && !url.startsWith("data:")) {
+          unexpectedRequests.push(url);
+        }
+      });
+
+      await page.goto(allowedDocUrl, { waitUntil: "load" });
+
+      // Verify initial slide 0
+      const initialState = await page.evaluate(() => {
+        const present = document.querySelector("#apb-slides > section.present");
+        return {
+          total: document.querySelectorAll("#apb-slides > section").length,
+          presentText: present?.textContent?.trim() || "",
+          index: window.__apbStandalone?.getCurrentIndex?.(),
+        };
+      });
+      assert.equal(initialState.total, 3);
+      assert.equal(initialState.index, 0);
+      assert.match(initialState.presentText, /Hello World/);
+
+      // Press ArrowRight -> advances to slide 1
+      await page.keyboard.press("ArrowRight");
+      const afterArrowRight = await page.evaluate(() => {
+        const present = document.querySelector("#apb-slides > section.present");
+        return {
+          index: window.__apbStandalone?.getCurrentIndex?.(),
+          hash: window.location.hash,
+          presentText: present?.textContent?.trim() || "",
+        };
+      });
+      assert.equal(afterArrowRight.index, 1);
+      assert.equal(afterArrowRight.hash, "#/1");
+      assert.match(afterArrowRight.presentText, /What is This\?/);
+
+      // Press Escape -> opens Overview Grid with 3 properly scaled thumbnails containing slide text
+      await page.keyboard.press("Escape");
+      await page.evaluate(
+        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      );
+      const overviewState = await page.evaluate(() => {
+        const overlay = document.getElementById("slide-overview-overlay");
+        const cards = Array.from(document.querySelectorAll(".overview-card"));
+        const thumbs = cards.map((card) => {
+          const vp = card.querySelector(".overview-thumb-viewport");
+          const stage = card.querySelector(".overview-thumb-stage");
+          const vpRect = vp.getBoundingClientRect();
+          const stageRect = stage.getBoundingClientRect();
+          const clonedSection = stage.querySelector("section");
+          return {
+            vpWidth: vpRect.width,
+            vpHeight: vpRect.height,
+            stageWidth: stageRect.width,
+            stageHeight: stageRect.height,
+            clonedText: clonedSection?.textContent?.trim() || "",
+          };
+        });
+        return {
+          overlayVisible: overlay?.classList.contains("visible") || false,
+          cardCount: cards.length,
+          currentCardIndex: cards.findIndex((c) =>
+            c.classList.contains("is-current"),
+          ),
+          thumbs,
+        };
+      });
+      assert.equal(overviewState.overlayVisible, true);
+      assert.equal(overviewState.cardCount, 3);
+      assert.equal(overviewState.currentCardIndex, 1);
+      for (const thumb of overviewState.thumbs) {
+        assert.ok(thumb.vpWidth > 0 && thumb.vpHeight > 0);
+        assert.ok(
+          Math.abs(thumb.stageWidth - thumb.vpWidth) <= 2,
+          `Stage width ${thumb.stageWidth} should match viewport width ${thumb.vpWidth} within 2px`,
+        );
+        assert.ok(
+          Math.abs(thumb.stageHeight - thumb.vpHeight) <= 2,
+          `Stage height ${thumb.stageHeight} should match viewport height ${thumb.vpHeight} within 2px`,
+        );
+      }
+      assert.match(overviewState.thumbs[0].clonedText, /Hello World/);
+      assert.match(overviewState.thumbs[1].clonedText, /What is This\?/);
+      assert.match(overviewState.thumbs[2].clonedText, /Thank You!/);
+
+      // Click 3rd card -> jumps to slide 2 and closes Overview Grid
+      await page.click('.overview-card[data-slide-index="2"]');
+      const afterOverviewSelect = await page.evaluate(() => {
+        const overlay = document.getElementById("slide-overview-overlay");
+        const present = document.querySelector("#apb-slides > section.present");
+        return {
+          overlayVisible: overlay?.classList.contains("visible") || false,
+          index: window.__apbStandalone?.getCurrentIndex?.(),
+          presentText: present?.textContent?.trim() || "",
+        };
+      });
+      assert.equal(afterOverviewSelect.overlayVisible, false);
+      assert.equal(afterOverviewSelect.index, 2);
+      assert.match(afterOverviewSelect.presentText, /Thank You!/);
+
+      // Open markdown-math-demo.html over file:// and verify KaTeX renders with zero errors
+      allowedDocUrl = pathToFileURL(mathPath).toString();
+      await page.goto(allowedDocUrl, { waitUntil: "load" });
+      await page.keyboard.press("ArrowRight");
+      const mathCheck = await page.evaluate(() => {
+        const present = document.querySelector("#apb-slides > section.present");
+        const katexCount = present?.querySelectorAll(".katex").length || 0;
+        return { katexCount };
+      });
+      assert.ok(mathCheck.katexCount >= 2, "Expected KaTeX math on slide 2");
+
+      // Open fragments & stripped speakerNotes deck over file://
+      allowedDocUrl = pathToFileURL(fragHtmlPath).toString();
+      await page.goto(allowedDocUrl, { waitUntil: "load" });
       const fragInitial = await page.evaluate(() => {
-        const notes = document.querySelector("aside.notes");
+        const notesCount = document.querySelectorAll("aside.notes").length;
         const frag = document.querySelector("#apb-slides > section.present .fragment");
         const slideNum = document.getElementById("apb-slide-number");
         return {
-          notesDisplay: notes ? getComputedStyle(notes).display : null,
+          notesCount,
+          hasSecretText: document.documentElement.innerHTML.includes(
+            "SECRET STANDALONE NOTE",
+          ),
           fragVisible: frag ? frag.classList.contains("visible") : null,
           slideNumText: slideNum?.textContent?.trim(),
           slideNumHidden: slideNum?.hidden,
         };
       });
-      assert.equal(fragInitial.notesDisplay, "none");
+      assert.equal(fragInitial.notesCount, 0);
+      assert.equal(fragInitial.hasSecretText, false);
       assert.equal(fragInitial.fragVisible, false);
       assert.equal(fragInitial.slideNumHidden, false);
       assert.equal(fragInitial.slideNumText, "1 / 2");
@@ -644,9 +917,9 @@ test(
         `Failed requests: ${failedRequests.join("; ")}`,
       );
       assert.deepEqual(
-        externalRequests,
+        unexpectedRequests,
         [],
-        `External requests: ${externalRequests.join("; ")}`,
+        `Unexpected network/file requests: ${unexpectedRequests.join("; ")}`,
       );
     } finally {
       try {

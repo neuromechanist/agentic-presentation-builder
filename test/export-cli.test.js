@@ -1,11 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   formatExportCliUsage,
   inferExportFormat,
   parseExportCliArgs,
   resolveDefaultOutputPath,
 } from "../src/utils/export-cli.js";
+
+const execFileAsync = promisify(execFile);
+const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
+const APB_BIN = resolve(REPO_ROOT, "bin/apb.js");
 
 test("parseExportCliArgs infers pdf output when format is omitted", () => {
   const args = parseExportCliArgs(["examples/hello-world.json"]);
@@ -117,4 +127,57 @@ test("parseExportCliArgs rejects unknown option", () => {
 test("parseExportCliArgs returns help flag", () => {
   const args = parseExportCliArgs(["--help"]);
   assert.equal(args.help, true);
+});
+
+test("apb export CLI writes standalone HTML from --output deck.html and exits 0", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "apb-export-cli-html-"));
+  const outputPath = join(tempDir, "deck.html");
+
+  try {
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        APB_BIN,
+        "export",
+        resolve(REPO_ROOT, "examples/hello-world.json"),
+        "--output",
+        outputPath,
+      ],
+      { cwd: REPO_ROOT },
+    );
+
+    assert.match(stdout, /Exported HTML:/);
+    const html = await readFile(outputPath, "utf-8");
+    assert.match(html, /<!DOCTYPE html>/i);
+    assert.match(html, /id="apb-deck-data"/);
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
+});
+
+test("apb export CLI exits 1 with validation errors on invalid deck JSON", async () => {
+  const tempDir = await mkdtemp(join(tmpdir(), "apb-export-cli-invalid-"));
+  const invalidDeckPath = join(tempDir, "invalid.json");
+  const outputPath = join(tempDir, "invalid.html");
+
+  try {
+    await writeFile(invalidDeckPath, JSON.stringify({ notAPresentation: true }));
+
+    await assert.rejects(
+      () =>
+        execFileAsync(
+          process.execPath,
+          [APB_BIN, "export", invalidDeckPath, "--output", outputPath],
+          { cwd: REPO_ROOT },
+        ),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /Presentation validation failed/);
+        assert.match(error.stderr, /Missing required field/);
+        return true;
+      },
+    );
+  } finally {
+    await rm(tempDir, { force: true, recursive: true });
+  }
 });

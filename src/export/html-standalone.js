@@ -1,7 +1,8 @@
+import { createHash } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, resolve } from "node:path";
+import { dirname, extname, isAbsolute, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { JSDOM } from "jsdom";
 import katex from "katex";
@@ -14,17 +15,32 @@ import {
   getContentType,
   resolvePresentationAssetPath,
 } from "../utils/present-cli.js";
+import { namespaceSvgIds } from "../utils/slide-overview.js";
 import { generateThemeCSS } from "../utils/theme.js";
 import { validatePresentation } from "../validator/index.js";
 
+const nodeRequire = createRequire(import.meta.url);
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const STYLES_CSS_PATH = resolve(PACKAGE_ROOT, "src/styles.css");
-const KATEX_DIST_DIR = resolve(PACKAGE_ROOT, "node_modules/katex/dist");
-const KATEX_CSS_PATH = resolve(KATEX_DIST_DIR, "katex.min.css");
-const PRISM_THEME_CSS_PATH = resolve(
-  PACKAGE_ROOT,
-  "node_modules/prismjs/themes/prism-tomorrow.css",
+const KATEX_CSS_PATH = nodeRequire.resolve("katex/dist/katex.min.css");
+const KATEX_DIST_DIR = dirname(KATEX_CSS_PATH);
+const PRISM_THEME_CSS_PATH = nodeRequire.resolve(
+  "prismjs/themes/prism-tomorrow.css",
 );
+
+const ALLOWED_LOCAL_IMAGE_EXTENSIONS = new Set([
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".avif",
+  ".svg",
+  ".bmp",
+  ".ico",
+]);
+
+const SVG_XLINK_NAMESPACE = "http://www.w3.org/1999/xlink";
 
 const DEFAULT_PRISM_LANGUAGES = [
   "javascript",
@@ -152,6 +168,9 @@ export async function buildStandaloneHtml({
   const document = dom.window.document;
   const root = document.getElementById("apb-slides-root");
 
+  // Strip speaker notes from exported standalone HTML so presenter notes never leak
+  root.querySelectorAll("aside.notes").forEach((noteEl) => noteEl.remove());
+
   applyMermaidDiagrams(root, document, parsed.slides, mermaidSvgs, warnings);
   const hasMath = renderMathInDocument(root, document);
   const hasCode = highlightCodeInDocument(root);
@@ -165,12 +184,13 @@ export async function buildStandaloneHtml({
   const stylesCss = await loadStylesCss();
   const katexCss = hasMath ? await loadInlinedKatexCss() : "";
   const prismCss = hasCode ? await loadPrismCss() : "";
+  const embeddedDeckData = stripSpeakerNotesFromDeck(presentationData);
 
   const html = assembleStandaloneDocument({
     dimensions,
     katexCss,
     metadata: parsed.metadata,
-    originalPresentationData: presentationData,
+    originalPresentationData: embeddedDeckData,
     prismCss,
     slidesHtml: processedSlidesHtml,
     stylesCss,
@@ -178,6 +198,14 @@ export async function buildStandaloneHtml({
   });
 
   return { html, warnings };
+}
+
+function stripSpeakerNotesFromDeck(presentationData) {
+  const sanitized = structuredClone(presentationData);
+  for (const slide of sanitized?.presentation?.slides || []) {
+    delete slide.speakerNotes;
+  }
+  return sanitized;
 }
 
 function validateOrThrow(presentationData, presentationPath = null) {
@@ -291,15 +319,45 @@ async function inlineAssetReference(
     return rawValue;
   }
 
+  const ext = extname(resolvedPath).toLowerCase();
+  if (!ALLOWED_LOCAL_IMAGE_EXTENSIONS.has(ext)) {
+    const warning = `Refusing to inline non-image local ${label} asset "${candidatePath}" (extension: "${ext || "none"}")`;
+    console.warn(`Warning: ${warning}`);
+    warnings.push(warning);
+    return rawValue;
+  }
+
+  if (isPathOutsideDirectory(resolvedPath, baseDir)) {
+    const warning = `Local ${label} asset "${candidatePath}" resolved outside presentation directory (${resolvedPath})`;
+    console.warn(`Warning: ${warning}`);
+    warnings.push(warning);
+  }
+
   let dataUri = cache.get(resolvedPath);
   if (!dataUri) {
     const bytes = await readFile(resolvedPath);
-    const mimeType = getContentType(resolvedPath);
+    const mimeType = getImageContentType(resolvedPath);
     dataUri = `data:${mimeType};base64,${bytes.toString("base64")}`;
     cache.set(resolvedPath, dataUri);
   }
 
   return wrappedInUrl ? `url("${dataUri}")` : dataUri;
+}
+
+function isPathOutsideDirectory(targetPath, baseDir) {
+  const rel = relative(resolve(baseDir), resolve(targetPath));
+  return rel.startsWith("..") || isAbsolute(rel);
+}
+
+function getImageContentType(filePath) {
+  switch (extname(filePath).toLowerCase()) {
+    case ".bmp":
+      return "image/bmp";
+    case ".ico":
+      return "image/x-icon";
+    default:
+      return getContentType(filePath);
+  }
 }
 
 function isCssColorOrGradient(value) {
@@ -396,21 +454,31 @@ function applyMermaidDiagrams(root, document, parsedSlides, mermaidSvgs, warning
     }
   }
 
+  const sections = Array.from(root.children).filter(
+    (child) => child.tagName && child.tagName.toLowerCase() === "section",
+  );
   const mermaidContainers = Array.from(root.querySelectorAll(".mermaid"));
   if (mermaidContainers.length === 0) {
     return;
   }
 
   let fallbackUsed = false;
+  const perSlideCounts = new Map();
 
   mermaidContainers.forEach((container, index) => {
+    const section = container.closest("section");
+    const slideIndex = Math.max(0, sections.indexOf(section));
+    const diagramIndex = perSlideCounts.get(slideIndex) ?? 0;
+    perSlideCounts.set(slideIndex, diagramIndex + 1);
+
     const svgMarkup = getMermaidSvgAt(mermaidSvgs, index);
     if (typeof svgMarkup === "string" && svgMarkup.includes("<svg")) {
       const wrapper = document.createElement("div");
       wrapper.innerHTML = svgMarkup;
-      wrapper.querySelectorAll("script").forEach((node) => node.remove());
       const svg = wrapper.querySelector("svg");
       if (svg) {
+        sanitizeSvgElement(svg);
+        namespaceSvgIds(svg, `mmd-s${slideIndex}-d${diagramIndex}-`);
         normalizeMermaidSvg(svg);
         container.innerHTML = "";
         container.appendChild(svg);
@@ -434,8 +502,57 @@ function applyMermaidDiagrams(root, document, parsedSlides, mermaidSvgs, warning
   if (fallbackUsed) {
     const warning =
       "One or more Mermaid diagrams could not be pre-rendered as SVG and were embedded as fallback code blocks.";
+    console.warn(`Warning: ${warning}`);
     warnings.push(warning);
   }
+}
+
+function sanitizeSvgElement(svg) {
+  svg
+    .querySelectorAll("script, iframe, object, embed")
+    .forEach((node) => node.remove());
+
+  const elements = [svg, ...svg.querySelectorAll("*")];
+  for (const el of elements) {
+    for (const attr of Array.from(el.attributes)) {
+      const nameLower = attr.name.toLowerCase();
+      if (nameLower.startsWith("on")) {
+        el.removeAttribute(attr.name);
+        continue;
+      }
+      if (
+        nameLower === "href" ||
+        nameLower === "xlink:href" ||
+        nameLower === "src" ||
+        nameLower === "action" ||
+        nameLower === "formaction"
+      ) {
+        if (isUnsafeUrlProtocol(attr.value)) {
+          el.removeAttribute(attr.name);
+        }
+      }
+    }
+
+    const xlinkHref = el.getAttributeNS?.(SVG_XLINK_NAMESPACE, "href");
+    if (xlinkHref && isUnsafeUrlProtocol(xlinkHref)) {
+      el.removeAttributeNS(SVG_XLINK_NAMESPACE, "href");
+    }
+  }
+}
+
+function isUnsafeUrlProtocol(value) {
+  let normalized = "";
+  const text = String(value || "");
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) > 0x20) {
+      normalized += text[i].toLowerCase();
+    }
+  }
+  return (
+    normalized.startsWith("javascript:") ||
+    normalized.startsWith("vbscript:") ||
+    normalized.startsWith("data:text/html")
+  );
 }
 
 function getMermaidSvgAt(mermaidSvgs, index) {
@@ -514,8 +631,7 @@ async function captureMermaidSvgs(options) {
     });
 
     const exportUrl = new URL(runtime.presentationUrl);
-    exportUrl.searchParams.set("export", "pdf");
-    exportUrl.searchParams.set("print-pdf", "1");
+    exportUrl.searchParams.set("export", "pptx");
 
     await page.goto(exportUrl.toString(), { waitUntil: "load" });
     await page.waitForFunction(
@@ -775,9 +891,8 @@ function splitMathSegments(text) {
 
 function getPrismRuntime() {
   if (!cachedPrismRuntime) {
-    const require = createRequire(import.meta.url);
-    const Prism = require("prismjs");
-    const loadLanguages = require("prismjs/components/index.js");
+    const Prism = nodeRequire("prismjs");
+    const loadLanguages = nodeRequire("prismjs/components/index.js");
     loadLanguages(DEFAULT_PRISM_LANGUAGES);
     cachedPrismRuntime = { Prism, loadLanguages };
   }
@@ -1591,12 +1706,16 @@ function buildStandaloneRuntimeScript() {
 
   function toggleFullscreen() {
     try {
+      var result;
       if (!document.fullscreenElement) {
         if (document.documentElement.requestFullscreen) {
-          document.documentElement.requestFullscreen();
+          result = document.documentElement.requestFullscreen();
         }
       } else if (document.exitFullscreen) {
-        document.exitFullscreen();
+        result = document.exitFullscreen();
+      }
+      if (result && typeof result.catch === "function") {
+        result.catch(function () {});
       }
     } catch (e) {
       // Fullscreen may be blocked outside user gesture
@@ -2108,6 +2227,9 @@ function buildStandaloneRuntimeScript() {
     }
 
     if (key === "ArrowRight" || key === " " || key === "PageDown" || key === "ArrowDown") {
+      if (key === " " && event.target && event.target.closest && event.target.closest("button, a")) {
+        return;
+      }
       event.preventDefault();
       next();
       return;
@@ -2223,13 +2345,18 @@ function assembleStandaloneDocument({
     .join("\n\n");
 
   const embeddedJson = serializeJsonForScriptTag(originalPresentationData);
-  const runtimeScript = buildStandaloneRuntimeScript();
+  const runtimeScript = `\n${buildStandaloneRuntimeScript()}\n`;
+  const runtimeHash = createHash("sha256")
+    .update(runtimeScript, "utf-8")
+    .digest("base64");
+  const cspContent = `default-src 'none'; script-src 'sha256-${runtimeHash}'; style-src 'unsafe-inline'; img-src data: https: http:; font-src data:;`;
 
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Content-Security-Policy" content="${cspContent}">
   <title>${title}</title>
   <style>
 ${combinedCss}
@@ -2253,9 +2380,7 @@ ${slidesHtml}
     <div class="apb-blackout" id="apb-blackout" aria-hidden="true"></div>
   </div>
   <script type="application/json" id="apb-deck-data">${embeddedJson}</script>
-  <script>
-${runtimeScript}
-  </script>
+  <script>${runtimeScript}</script>
 </body>
 </html>
 `;
