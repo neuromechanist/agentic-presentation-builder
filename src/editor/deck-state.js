@@ -32,7 +32,7 @@ const LAYOUT_DEFAULT_AREA = {
 };
 
 const LAYOUT_ALLOWED_AREAS = {
-  title: new Set(['center', 'header', 'footer']),
+  title: new Set(['center']),
   'two-column': new Set(['header', 'left', 'right', 'footer']),
   'single-column': new Set(['header', 'content', 'footer']),
   blank: new Set(['header', 'content', 'footer']),
@@ -249,7 +249,20 @@ function validateCandidateDeck(candidate) {
   return validation;
 }
 
-function renumberAreaOrders(elements) {
+function assertAreaAllowedForLayout(area, layout) {
+  if (!VALID_AREAS.has(area)) {
+    throw new Error(`Invalid element area: ${area}`);
+  }
+
+  const allowedAreas = LAYOUT_ALLOWED_AREAS[layout];
+  if (allowedAreas && !allowedAreas.has(area)) {
+    throw new Error(
+      `Area "${area}" is not supported by layout "${layout}". Allowed areas: ${Array.from(allowedAreas).join(', ')}`,
+    );
+  }
+}
+
+function renumberAreaOrders(elements, targetArea = null) {
   const nextOrderByArea = new Map();
 
   for (const element of elements) {
@@ -258,6 +271,10 @@ function renumberAreaOrders(elements) {
     }
 
     const area = element.position?.area || 'content';
+    if (targetArea !== null && area !== targetArea) {
+      continue;
+    }
+
     const order = nextOrderByArea.get(area) ?? 0;
     if (isPlainObject(element.position)) {
       element.position.order = order;
@@ -275,26 +292,38 @@ function remapAreasForLayout(slide, nextLayout) {
   }
 
   const fallbackArea = LAYOUT_DEFAULT_AREA[nextLayout] || 'content';
-  let remapped = false;
-
-  for (const element of slide.elements) {
+  const entries = slide.elements.map((element, originalIndex) => {
     if (!isPlainObject(element)) {
-      continue;
+      return { element, originalIndex, originalOrder: 0, wasRemapped: false };
     }
 
     const currentArea = element.position?.area || 'content';
+    const originalOrder = Number.isInteger(element.position?.order)
+      ? element.position.order
+      : 0;
+
     if (!allowedAreas.has(currentArea)) {
       if (isPlainObject(element.position)) {
         element.position.area = fallbackArea;
       } else {
-        element.position = { area: fallbackArea, order: 0 };
+        element.position = { area: fallbackArea, order: originalOrder };
       }
-      remapped = true;
+      return { element, originalIndex, originalOrder, wasRemapped: true };
     }
-  }
 
-  if (remapped) {
-    renumberAreaOrders(slide.elements);
+    return { element, originalIndex, originalOrder, wasRemapped: false };
+  });
+
+  if (entries.some((entry) => entry.wasRemapped)) {
+    entries.sort((a, b) => {
+      if (a.originalOrder !== b.originalOrder) {
+        return a.originalOrder - b.originalOrder;
+      }
+      return a.originalIndex - b.originalIndex;
+    });
+    const sortedElements = entries.map((entry) => entry.element);
+    renumberAreaOrders(sortedElements, fallbackArea);
+    slide.elements = sortedElements;
   }
 }
 
@@ -635,16 +664,7 @@ export function addElement(deck, slideIndex, type, area) {
   const resolvedArea =
     area === undefined ? LAYOUT_DEFAULT_AREA[slideLayout] || 'content' : area;
 
-  if (!VALID_AREAS.has(resolvedArea)) {
-    throw new Error(`Invalid element area: ${resolvedArea}`);
-  }
-
-  const allowedAreas = LAYOUT_ALLOWED_AREAS[slideLayout];
-  if (allowedAreas && !allowedAreas.has(resolvedArea)) {
-    throw new Error(
-      `Area "${resolvedArea}" is not supported by layout "${slideLayout}". Allowed areas: ${Array.from(allowedAreas).join(', ')}`,
-    );
-  }
+  assertAreaAllowedForLayout(resolvedArea, slideLayout);
 
   const { elements } = slide;
 
@@ -696,7 +716,7 @@ export function moveElement(deck, slideIndex, fromIndex, toIndex) {
 
   const [moved] = elements.splice(fromIndex, 1);
   elements.splice(targetIndex, 0, moved);
-  renumberAreaOrders(elements);
+  renumberAreaOrders(elements, moved.position?.area || 'content');
   return nextDeck;
 }
 
@@ -714,8 +734,18 @@ export function updateElement(deck, slideIndex, elementIndex, patch) {
   const { slides } = nextDeck.presentation;
 
   assertSlideIndex(slides, slideIndex);
-  const { elements } = slides[slideIndex];
+  const slide = slides[slideIndex];
+  const slideLayout = slide.layout || 'single-column';
+  const { elements } = slide;
   assertElementIndex(elements, elementIndex);
+
+  if (
+    isPlainObject(patch.position) &&
+    Object.hasOwn(patch.position, 'area') &&
+    !isEmptyOptionalValue(patch.position.area)
+  ) {
+    assertAreaAllowedForLayout(patch.position.area, slideLayout);
+  }
 
   const existing = elements[elementIndex];
   const requiredFields =

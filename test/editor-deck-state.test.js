@@ -205,6 +205,50 @@ test('slide CRUD mutations are immutable and maintain schema invariants', () => 
     ['content', 'content'],
   );
 
+  // Switching single-column slide with a header element to title remaps header -> center and renders it
+  const withHeaderDeck = wrapSlides([
+    {
+      id: 'hdr-slide',
+      layout: 'single-column',
+      elements: [
+        {
+          type: 'text',
+          content: 'Surviving Header Text',
+          position: { area: 'header', order: 10 },
+        },
+        {
+          type: 'text',
+          content: 'Second By Order',
+          position: { area: 'content', order: 5 },
+        },
+        {
+          type: 'text',
+          content: 'First By Order',
+          position: { area: 'content', order: 1 },
+        },
+      ],
+    },
+  ]);
+  const hdrToTitle = updateSlideMeta(withHeaderDeck, 0, { layout: 'title' });
+  assert.deepEqual(
+    hdrToTitle.presentation.slides[0].elements.map((e) => [
+      e.content,
+      e.position.area,
+      e.position.order,
+    ]),
+    [
+      ['First By Order', 'center', 0],
+      ['Second By Order', 'center', 1],
+      ['Surviving Header Text', 'center', 2],
+    ],
+  );
+  const hdrToTitleHtml = buildPresentation(hdrToTitle).slidesHTML;
+  assert.ok(hdrToTitleHtml.includes('Surviving Header Text'));
+  assert.ok(
+    hdrToTitleHtml.indexOf('First By Order') <
+      hdrToTitleHtml.indexOf('Second By Order'),
+  );
+
   // duplicateSlide generates unique -copy and -copy-2 IDs
   const dup1 = duplicateSlide(original, 0);
   assert.equal(dup1.presentation.slides[1].id, 'intro-copy');
@@ -282,6 +326,18 @@ test('element CRUD mutations handle ordering, required fields, and empty style.c
     /not supported by layout "title"/,
   );
   assert.throws(
+    () => addElement(titleDeck, 0, 'text', 'header'),
+    /not supported by layout "title"/,
+  );
+  assert.throws(
+    () => addElement(titleDeck, 0, 'text', 'footer'),
+    /not supported by layout "title"/,
+  );
+  assert.throws(
+    () => updateElement(titleDeck, 0, 0, { position: { area: 'header' } }),
+    /not supported by layout "title"/,
+  );
+  assert.throws(
     () => addElement(original, 0, 'text', 'left'),
     /not supported by layout "single-column"/,
   );
@@ -299,6 +355,28 @@ test('element CRUD mutations handle ordering, required fields, and empty style.c
   assert.ok(
     movedHtml.indexOf('Add important context or a takeaway here.') <
       movedHtml.indexOf('Welcome'),
+  );
+
+  // moveElement preserves explicit position.order on untouched areas
+  const multiAreaDeck = wrapSlides([
+    {
+      id: 'multi',
+      layout: 'single-column',
+      elements: [
+        { type: 'text', content: 'Header A', position: { area: 'header', order: 10 } },
+        { type: 'text', content: 'Content 1', position: { area: 'content', order: 0 } },
+        { type: 'text', content: 'Content 2', position: { area: 'content', order: 1 } },
+      ],
+    },
+  ]);
+  const movedContent = moveElement(multiAreaDeck, 0, 2, 1);
+  assert.equal(movedContent.presentation.slides[0].elements[0].position.order, 10);
+  assert.deepEqual(
+    movedContent.presentation.slides[0].elements.slice(1).map((e) => [e.content, e.position.order]),
+    [
+      ['Content 2', 0],
+      ['Content 1', 1],
+    ],
   );
 
   // updateElement preserves required fields, ignores type override, and strips empty style.color
