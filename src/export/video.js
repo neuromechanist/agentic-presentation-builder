@@ -1,7 +1,16 @@
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import puppeteer from "puppeteer-core";
 import { resolveChromeExecutablePath } from "../utils/chrome.js";
@@ -185,7 +194,7 @@ export function buildFfmpegArgs({
         "-i",
         manifestPath,
         "-vf",
-        `fps=${fps},format=yuv420p`,
+        `fps=${fps},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p`,
         "-t",
         formatSeconds(totalDuration),
         ...codecArgs,
@@ -209,7 +218,7 @@ export function buildFfmpegArgs({
       frame.path,
     );
     filterParts.push(
-      `[${index}:v]fps=${fps},format=yuv420p,settb=AVTB[v${index}]`,
+      `[${index}:v]fps=${fps},scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,settb=AVTB[v${index}]`,
     );
   }
 
@@ -321,6 +330,7 @@ export async function exportPresentationToVideo(options) {
   let tempDirectory;
   let browser;
   let runtime;
+  let pendingTempOutputPath = null;
 
   try {
     tempDirectory = await mkdtemp(join(tmpdir(), "agentic-video-export-"));
@@ -377,11 +387,18 @@ export async function exportPresentationToVideo(options) {
     await closeQuietly(browser, "Browser");
     browser = null;
 
+    const outputDir = dirname(resolvedOutputPath);
+    await mkdir(outputDir, { recursive: true });
+    pendingTempOutputPath = join(
+      outputDir,
+      `.${basename(resolvedOutputPath)}.${process.pid}-${Date.now()}-${randomUUID().slice(0, 8)}.tmp`,
+    );
+
     const concatManifestPath = join(tempDirectory, "concat-manifest.txt");
     const ffmpegPlan = buildFfmpegArgs({
       format,
       frames,
-      outputPath: resolvedOutputPath,
+      outputPath: pendingTempOutputPath,
       fps,
       transitionDuration,
       concatManifestPath,
@@ -395,15 +412,17 @@ export async function exportPresentationToVideo(options) {
       await writeFile(concatManifestPath, ffmpegPlan.concatManifest, "utf-8");
     }
 
-    await mkdir(dirname(resolvedOutputPath), { recursive: true });
     await runFfmpeg(ffmpegPath, ffmpegPlan.args, format);
 
-    const outputStat = await stat(resolvedOutputPath);
+    const outputStat = await stat(pendingTempOutputPath);
     if (!outputStat.isFile() || outputStat.size === 0) {
       throw new Error(
         `Video export produced an empty output file: ${resolvedOutputPath}`,
       );
     }
+
+    await rename(pendingTempOutputPath, resolvedOutputPath);
+    pendingTempOutputPath = null;
 
     return {
       outputPath: resolvedOutputPath,
@@ -417,6 +436,9 @@ export async function exportPresentationToVideo(options) {
   } finally {
     await closeQuietly(runtime?.server, "Server");
     await closeQuietly(browser, "Browser");
+    if (pendingTempOutputPath) {
+      await rm(pendingTempOutputPath, { force: true });
+    }
     if (tempDirectory) {
       await rm(tempDirectory, { force: true, recursive: true });
     }
@@ -425,12 +447,33 @@ export async function exportPresentationToVideo(options) {
 
 function resolveVideoFormat(explicitFormat, outputPath) {
   const fromExt = extname(outputPath).toLowerCase().replace(/^\./, "");
-  const format = String(explicitFormat || fromExt || "mp4").toLowerCase();
+  const normalizedExplicit = explicitFormat
+    ? String(explicitFormat).toLowerCase()
+    : null;
+
+  if (normalizedExplicit && !SUPPORTED_VIDEO_FORMATS.has(normalizedExplicit)) {
+    throw new Error(
+      `Unsupported video format: ${explicitFormat} (expected mp4 or webm)`,
+    );
+  }
+
+  if (
+    normalizedExplicit &&
+    SUPPORTED_VIDEO_FORMATS.has(fromExt) &&
+    fromExt !== normalizedExplicit
+  ) {
+    throw new Error(
+      `Output path extension ".${fromExt}" conflicts with --format ${normalizedExplicit}: ${outputPath}`,
+    );
+  }
+
+  const format = normalizedExplicit || fromExt || "mp4";
   if (!SUPPORTED_VIDEO_FORMATS.has(format)) {
     throw new Error(
       `Unsupported video format: ${format} (expected mp4 or webm)`,
     );
   }
+
   return format;
 }
 
@@ -536,6 +579,15 @@ async function captureVideoFrames({
         await waitForPaintAndDelay(page, waitMs);
         await captureStep();
       }
+
+      const remainingNext = await page.evaluate(() =>
+        Boolean(window.Reveal.availableFragments()?.next),
+      );
+      if (remainingNext) {
+        throw new Error(
+          `Slide ${slideIndex + 1} still has uncaptured fragments after ${maxSteps} steps; aborting video capture.`,
+        );
+      }
     }
 
     for (let stepIndex = 0; stepIndex < stepPaths.length; stepIndex += 1) {
@@ -568,12 +620,24 @@ async function waitForPaintAndDelay(page, waitMs) {
 }
 
 function buildCodecArgs(format, fps, outputPath) {
+  const colorArgs = [
+    "-colorspace",
+    "bt709",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-color_range",
+    "tv",
+  ];
+
   if (format === "webm") {
     return [
       "-c:v",
       "libvpx-vp9",
       "-pix_fmt",
       "yuv420p",
+      ...colorArgs,
       "-b:v",
       "0",
       "-crf",
@@ -584,6 +648,8 @@ function buildCodecArgs(format, fps, outputPath) {
       "4",
       "-row-mt",
       "1",
+      "-f",
+      "webm",
       "-r",
       String(fps),
       "-y",
@@ -596,8 +662,11 @@ function buildCodecArgs(format, fps, outputPath) {
     "libx264",
     "-pix_fmt",
     "yuv420p",
+    ...colorArgs,
     "-movflags",
     "+faststart",
+    "-f",
+    "mp4",
     "-r",
     String(fps),
     "-y",
@@ -666,7 +735,13 @@ function countFragmentSteps(slide) {
 }
 
 function escapeConcatPath(filePath) {
-  return String(filePath).replace(/'/g, "'\\''");
+  const normalized = String(filePath);
+  if (/[\r\n\0]/.test(normalized)) {
+    throw new Error(
+      "Frame path cannot contain newline or NUL characters in FFmpeg concat manifest",
+    );
+  }
+  return normalized.replace(/'/g, "'\\''");
 }
 
 function formatSeconds(value) {

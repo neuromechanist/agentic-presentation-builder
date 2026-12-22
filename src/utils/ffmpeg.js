@@ -31,7 +31,12 @@ export function resolveFfmpegExecutablePath(explicitPath) {
   }
 
   const envPath = process.env.FFMPEG_PATH;
-  if (envPath && existsSync(envPath)) {
+  if (envPath) {
+    if (!existsSync(envPath)) {
+      throw new Error(
+        `FFmpeg executable configured via FFMPEG_PATH was not found at ${envPath}. ${MISSING_FFMPEG_HINT}`,
+      );
+    }
     return envPath;
   }
 

@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -127,7 +127,7 @@ test("schema and parser accept optional per-slide duration and reject values bel
   assert.equal(invalidResult.valid, false);
 });
 
-test("resolveFfmpegExecutablePath throws an actionable error for missing explicit path", () => {
+test("resolveFfmpegExecutablePath throws an actionable error for missing explicit path and nonexistent FFMPEG_PATH", () => {
   assert.ok(Array.isArray(DEFAULT_FFMPEG_PATHS));
   assert.throws(
     () => resolveFfmpegExecutablePath("/nonexistent/path/to/ffmpeg"),
@@ -138,6 +138,26 @@ test("resolveFfmpegExecutablePath throws an actionable error for missing explici
       return true;
     },
   );
+
+  const previousEnv = process.env.FFMPEG_PATH;
+  process.env.FFMPEG_PATH = "/nonexistent/env/path/to/ffmpeg";
+  try {
+    assert.throws(
+      () => resolveFfmpegExecutablePath(),
+      (error) => {
+        assert.match(error.message, /FFMPEG_PATH/);
+        assert.match(error.message, /--ffmpeg-path/);
+        assert.match(error.message, /brew install ffmpeg/);
+        return true;
+      },
+    );
+  } finally {
+    if (previousEnv === undefined) {
+      delete process.env.FFMPEG_PATH;
+    } else {
+      process.env.FFMPEG_PATH = previousEnv;
+    }
+  }
 });
 
 test("normalizeVideoDimensions enforces even integer dimensions >= 2", () => {
@@ -260,10 +280,12 @@ test("buildFfmpegArgs generates normalized monotonic xfade filter graphs for mp4
   assert.notEqual(filterIndex, -1);
   const filterGraph = mp4Plan.args[filterIndex + 1];
 
-  // Every input stream must be normalized with fps=<fps>,format=yuv420p,settb=AVTB
+  // Every input stream must be normalized with BT.709 color conversion, fps, yuv420p, and AVTB
   for (let i = 0; i < frames.length; i += 1) {
     assert.ok(
-      filterGraph.includes(`[${i}:v]fps=30,format=yuv420p,settb=AVTB[v${i}]`),
+      filterGraph.includes(
+        `[${i}:v]fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,settb=AVTB[v${i}]`,
+      ),
       `Missing normalization for input ${i}`,
     );
   }
@@ -271,7 +293,7 @@ test("buildFfmpegArgs generates normalized monotonic xfade filter graphs for mp4
   // Intra-slide fragment step (frame 0 -> 1) uses concat, not xfade
   assert.match(filterGraph, /\[v0\]\[v1\]concat=n=2:v=1:a=0/);
 
-  // Only slide boundaries (3 of them) emit xfade=transition=fade with monotonic offsets
+  // Only slide boundaries (3 of them) emit xfade=transition=fade with exact durations and monotonic offsets
   const xfadeMatches = [
     ...filterGraph.matchAll(
       /xfade=transition=fade:duration=([0-9.]+):offset=([0-9.]+)/g,
@@ -279,19 +301,24 @@ test("buildFfmpegArgs generates normalized monotonic xfade filter graphs for mp4
   ];
   assert.equal(xfadeMatches.length, 3);
 
+  const durations = xfadeMatches.map((m) => Number.parseFloat(m[1]));
   const offsets = xfadeMatches.map((m) => Number.parseFloat(m[2]));
-  assert.ok(offsets[0] > 0);
-  assert.ok(offsets[0] < offsets[1], `Expected ${offsets[0]} < ${offsets[1]}`);
-  assert.ok(offsets[1] < offsets[2], `Expected ${offsets[1]} < ${offsets[2]}`);
+  assert.deepEqual(durations, [0.4, 0.4, 0.4]);
+  assert.deepEqual(offsets, [4.1, 5.7, 6.3]);
 
-  // Codec flags for MP4
+  // Codec, BT.709, and explicit container flags for MP4
   const joinedMp4 = mp4Plan.args.join(" ");
   assert.match(joinedMp4, /-c:v libx264/);
   assert.match(joinedMp4, /-pix_fmt yuv420p/);
+  assert.match(
+    joinedMp4,
+    /-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv/,
+  );
   assert.match(joinedMp4, /-movflags \+faststart/);
+  assert.match(joinedMp4, /-f mp4/);
   assert.match(joinedMp4, /-r 30 -y \/tmp\/out\.mp4$/);
 
-  // Codec flags for WebM
+  // Codec, BT.709, and explicit container flags for WebM
   const webmPlan = buildFfmpegArgs({
     format: "webm",
     frames,
@@ -303,9 +330,102 @@ test("buildFfmpegArgs generates normalized monotonic xfade filter graphs for mp4
   const joinedWebm = webmPlan.args.join(" ");
   assert.match(joinedWebm, /-c:v libvpx-vp9/);
   assert.match(joinedWebm, /-pix_fmt yuv420p/);
+  assert.match(
+    joinedWebm,
+    /-colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv/,
+  );
   assert.match(joinedWebm, /-b:v 0 -crf 32/);
   assert.match(joinedWebm, /-deadline good -cpu-used 4 -row-mt 1/);
+  assert.match(joinedWebm, /-f webm/);
   assert.match(joinedWebm, /-r 24 -y \/tmp\/out\.webm$/);
+});
+
+test("buildFfmpegArgs clamps transition duration on short slides, enforces 40 vs 41 frame threshold, and validates manifest paths", async () => {
+  // Transition clamping: 0.5s slides with 0.4s transition -> duration 0.225, offset 0.275
+  const shortSlidePlan = buildFfmpegArgs({
+    format: "mp4",
+    frames: [
+      { path: "/tmp/short1.png", duration: 0.5, isSlideBoundary: false },
+      { path: "/tmp/short2.png", duration: 0.5, isSlideBoundary: true },
+    ],
+    outputPath: "/tmp/short.mp4",
+    fps: 30,
+    transitionDuration: 0.4,
+  });
+  assert.equal(shortSlidePlan.mode, "xfade");
+  const shortFilter =
+    shortSlidePlan.args[shortSlidePlan.args.indexOf("-filter_complex") + 1];
+  assert.match(
+    shortFilter,
+    /xfade=transition=fade:duration=0\.225:offset=0\.275/,
+  );
+
+  // Exact boundary threshold: 40 frames stays xfade, 41 frames falls back to concat
+  const makeFrames = (count) =>
+    Array.from({ length: count }, (_, i) => ({
+      path: `/tmp/frame-${i}.png`,
+      duration: 2,
+      isSlideBoundary: i > 0,
+    }));
+
+  const atThreshold = buildFfmpegArgs({
+    format: "mp4",
+    frames: makeFrames(MAX_XFADE_FRAMES),
+    outputPath: "/tmp/at-40.mp4",
+    fps: 30,
+    transitionDuration: 0.4,
+  });
+  assert.equal(atThreshold.mode, "xfade");
+  assert.equal(atThreshold.fallbackReason, null);
+
+  const aboveThreshold = buildFfmpegArgs({
+    format: "mp4",
+    frames: makeFrames(MAX_XFADE_FRAMES + 1),
+    outputPath: "/tmp/at-41.mp4",
+    fps: 30,
+    transitionDuration: 0.4,
+  });
+  assert.equal(aboveThreshold.mode, "concat");
+  assert.match(aboveThreshold.fallbackReason, /41 frames/);
+  assert.ok(
+    aboveThreshold.args.includes(
+      "fps=30,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p",
+    ),
+  );
+
+  // Newline and NUL rejection in buildConcatManifest
+  assert.throws(
+    () => buildConcatManifest([{ path: "/tmp/bad\nframe.png", duration: 1 }]),
+    /newline or NUL/,
+  );
+  assert.throws(
+    () => buildConcatManifest([{ path: "/tmp/bad\rframe.png", duration: 1 }]),
+    /newline or NUL/,
+  );
+  assert.throws(
+    () => buildConcatManifest([{ path: "/tmp/bad\0frame.png", duration: 1 }]),
+    /newline or NUL/,
+  );
+
+  // Conflicting extension check rejects before launching Chrome
+  await assert.rejects(
+    () =>
+      exportPresentationToVideo({
+        presentationPath: HELLO_WORLD_PATH,
+        outputPath: "/tmp/conflict.webm",
+        format: "mp4",
+      }),
+    /conflicts with --format mp4/,
+  );
+  await assert.rejects(
+    () =>
+      exportPresentationToVideo({
+        presentationPath: HELLO_WORLD_PATH,
+        outputPath: "/tmp/conflict.mp4",
+        format: "webm",
+      }),
+    /conflicts with --format webm/,
+  );
 });
 
 test("buildFfmpegArgs falls back cleanly to concat demuxer on transitionDuration=0, single frame, or > 40 frames", () => {
@@ -402,9 +522,11 @@ test(
       const mp4Probe = await probeVideoStream(mp4Path, localFfmpeg);
       assert.equal(mp4Probe.codec, "h264");
       assert.equal(mp4Probe.pixFmt, "yuv420p");
+      assert.equal(mp4Probe.width, 640);
+      assert.equal(mp4Probe.height, 360);
       assert.ok(
-        mp4Probe.duration > 2,
-        `Expected MP4 duration > 2s, got ${mp4Probe.duration}`,
+        Math.abs(mp4Probe.duration - 2.6) < 0.2,
+        `Expected MP4 duration near 2.6s, got ${mp4Probe.duration}`,
       );
 
       const webmResult = await exportPresentationToVideo({
@@ -431,9 +553,12 @@ test(
 
       const webmProbe = await probeVideoStream(webmPath, localFfmpeg);
       assert.equal(webmProbe.codec, "vp9");
+      assert.equal(webmProbe.pixFmt, "yuv420p");
+      assert.equal(webmProbe.width, 640);
+      assert.equal(webmProbe.height, 360);
       assert.ok(
-        webmProbe.duration > 2,
-        `Expected WebM duration > 2s, got ${webmProbe.duration}`,
+        Math.abs(webmProbe.duration - 2.6) < 0.2,
+        `Expected WebM duration near 2.6s, got ${webmProbe.duration}`,
       );
     } finally {
       await rm(tempDir, { force: true, recursive: true });
@@ -506,6 +631,43 @@ test(
       assert.ok(
         withFragProbe.duration > 3.2 && withFragProbe.duration < 4.6,
         `Unexpected fragmented video duration: ${withFragProbe.duration}`,
+      );
+
+      // Extract PNG stills at early (step 0), middle (step 1), and late (step 2) timestamps
+      // and confirm fragments visually appear step-by-step rather than all at once.
+      const extractStill = async (seconds, name) => {
+        const stillPath = join(tempDir, name);
+        await execFileAsync(localFfmpeg, [
+          "-ss",
+          String(seconds),
+          "-i",
+          withFragPath,
+          "-frames:v",
+          "1",
+          "-y",
+          stillPath,
+        ]);
+        return readFile(stillPath);
+      };
+      const [earlyFrame, middleFrame, lateFrame] = await Promise.all([
+        extractStill(0.3, "early.png"),
+        extractStill(1.2, "middle.png"),
+        extractStill(2.2, "late.png"),
+      ]);
+      assert.notEqual(
+        Buffer.compare(earlyFrame, middleFrame),
+        0,
+        "Expected fragment A reveal to change frame between 0.3s and 1.2s",
+      );
+      assert.notEqual(
+        Buffer.compare(middleFrame, lateFrame),
+        0,
+        "Expected fragment B reveal to change frame between 1.2s and 2.2s",
+      );
+      assert.notEqual(
+        Buffer.compare(earlyFrame, lateFrame),
+        0,
+        "Expected initial frame and final fragment frame to differ",
       );
 
       const noFrag = await exportPresentationToVideo({

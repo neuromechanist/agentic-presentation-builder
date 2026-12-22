@@ -1,17 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { resolveChromeExecutablePath } from "../src/utils/chrome.js";
 import {
   formatExportCliUsage,
   inferExportFormat,
   parseExportCliArgs,
   resolveDefaultOutputPath,
 } from "../src/utils/export-cli.js";
+import { resolveFfmpegExecutablePath } from "../src/utils/ffmpeg.js";
+import { parseDeckArchive } from "../src/utils/local-deck.js";
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -342,9 +345,75 @@ test("apb export CLI writes a zip archive via --format zip and exits 0", async (
 
     assert.match(stdout, /Exported ZIP:/);
     const bytes = await readFile(outputPath);
-    assert.equal(bytes[0], 0x50);
-    assert.equal(bytes[1], 0x4b);
+    const parsedArchive = await parseDeckArchive(bytes);
+    assert.ok(parsedArchive.entryJsonPath);
+    const entryFile = parsedArchive.filesByPath.get(
+      parsedArchive.entryJsonPath,
+    );
+    const deckJson = JSON.parse(await entryFile.text());
+    assert.equal(deckJson.presentation.metadata.title, "Hello World");
+    assert.equal(deckJson.presentation.slides.length, 3);
   } finally {
     await rm(tempDir, { force: true, recursive: true });
   }
 });
+
+function hasLocalChromeAndFfmpeg() {
+  try {
+    resolveChromeExecutablePath();
+    resolveFfmpegExecutablePath();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test(
+  "apb export CLI writes MP4 video via --format mp4 and exits 0",
+  {
+    skip: hasLocalChromeAndFfmpeg()
+      ? false
+      : "Requires local Chrome and FFmpeg",
+  },
+  async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), "apb-export-cli-mp4-"));
+    const outputPath = join(tempDir, "hello-world.mp4");
+
+    try {
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          APB_BIN,
+          "export",
+          resolve(REPO_ROOT, "examples/hello-world.json"),
+          "--format",
+          "mp4",
+          "--width",
+          "640",
+          "--height",
+          "360",
+          "--fps",
+          "15",
+          "--slide-duration",
+          "1",
+          "--transition-duration",
+          "0.2",
+          "--wait",
+          "100",
+          "--output",
+          outputPath,
+        ],
+        { cwd: REPO_ROOT },
+      );
+
+      assert.match(stdout, /Exported MP4:/);
+      const outputStat = await stat(outputPath);
+      assert.ok(
+        outputStat.size > 5 * 1024,
+        `Expected MP4 size > 5KB, got ${outputStat.size}`,
+      );
+    } finally {
+      await rm(tempDir, { force: true, recursive: true });
+    }
+  },
+);
