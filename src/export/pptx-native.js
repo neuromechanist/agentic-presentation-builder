@@ -93,7 +93,7 @@ const LIGHT_ALERT_COLORS = {
 const DARK_ALERT_COLORS = {
   note: { title: "60A5FA", body: "DBEAFE" },
   tip: { title: "34D399", body: "D1FAE5" },
-  important: { title: "C084FC", body: "EDE9FE" },
+  important: { title: "C084FC", body: "F3E8FF" },
   warning: { title: "FBBF24", body: "FEF3C7" },
   caution: { title: "F87171", body: "FEE2E2" },
 };
@@ -150,6 +150,7 @@ export async function exportNativePptx({
     warnings,
     svgCache: new Map(),
     mathCache: new Map(),
+    remoteImageCache: new Map(),
   };
 
   try {
@@ -182,12 +183,14 @@ export async function exportNativePptx({
   }
 
   if (warnings.length > 0) {
+    const preview = warnings
+      .slice(0, 5)
+      .map((w) => `[slide ${w.slideIndex + 1} ${w.code}] ${w.message}`)
+      .join("; ");
+    const overflow =
+      warnings.length > 5 ? `; and ${warnings.length - 5} more` : "";
     console.warn(
-      `Native PPTX export completed with ${warnings.length} warning(s): ` +
-        warnings
-          .slice(0, 5)
-          .map((w) => `[slide ${w.slideIndex + 1} ${w.code}] ${w.message}`)
-          .join("; "),
+      `Native PPTX export completed with ${warnings.length} warning(s): ${preview}${overflow}`,
     );
   }
 
@@ -309,10 +312,29 @@ function normalizeRendererResult(res) {
   };
 }
 
-async function rasterizeSvgAsset(svgPath, ctx, slideIndex, { width, height }) {
-  const cacheKey = `${svgPath}|${width}x${height}`;
+async function rasterizeSvgAsset(
+  svgInput,
+  ctx,
+  slideIndex,
+  { width, height, label = null },
+) {
+  const isContent = typeof svgInput === "object" && svgInput !== null;
+  const displayLabel = label || (isContent ? "inline-svg" : String(svgInput));
+  const cacheKey = isContent
+    ? `content:${svgInput.svgContent.length}:${svgInput.svgContent.slice(0, 64)}|${width}x${height}`
+    : `path:${svgInput}|${width}x${height}`;
+
   if (ctx.svgCache.has(cacheKey)) {
-    return ctx.svgCache.get(cacheKey);
+    const cached = ctx.svgCache.get(cacheKey);
+    if (!cached.path) {
+      recordWarning(
+        ctx,
+        slideIndex,
+        "SVG_RASTERIZE_FALLBACK",
+        `Could not rasterize SVG "${displayLabel}": ${cached.error}`,
+      );
+    }
+    return cached;
   }
 
   if (!ctx.svgRenderer) {
@@ -322,21 +344,31 @@ async function rasterizeSvgAsset(svgPath, ctx, slideIndex, { width, height }) {
       ctx,
       slideIndex,
       "SVG_RASTERIZE_FALLBACK",
-      `Could not rasterize SVG "${svgPath}": ${failed.error}`,
+      `Could not rasterize SVG "${displayLabel}": ${failed.error}`,
     );
     return failed;
   }
 
   try {
-    const raw = await ctx.svgRenderer({ svgPath, width, height });
+    const payload = isContent
+      ? { svgContent: svgInput.svgContent, width, height }
+      : { svgPath: svgInput, width, height };
+    const raw = await ctx.svgRenderer(payload);
     const normalized = normalizeRendererResult(raw);
+    if (normalized.path && (!normalized.width || !normalized.height)) {
+      const dims = await readImageDimensionsFromFile(normalized.path);
+      if (dims) {
+        normalized.width = dims.width;
+        normalized.height = dims.height;
+      }
+    }
     ctx.svgCache.set(cacheKey, normalized);
     if (!normalized.path) {
       recordWarning(
         ctx,
         slideIndex,
         "SVG_RASTERIZE_FALLBACK",
-        `Could not rasterize SVG "${svgPath}": ${normalized.error}`,
+        `Could not rasterize SVG "${displayLabel}": ${normalized.error}`,
       );
     }
     return normalized;
@@ -350,7 +382,7 @@ async function rasterizeSvgAsset(svgPath, ctx, slideIndex, { width, height }) {
       ctx,
       slideIndex,
       "SVG_RASTERIZE_FALLBACK",
-      `Could not rasterize SVG "${svgPath}": ${failed.error}`,
+      `Could not rasterize SVG "${displayLabel}": ${failed.error}`,
     );
     return failed;
   }
@@ -359,7 +391,16 @@ async function rasterizeSvgAsset(svgPath, ctx, slideIndex, { width, height }) {
 async function renderDisplayMathAsset(latex, options, ctx, slideIndex) {
   const cacheKey = `${latex}|${options.color}|${options.fontSize}|${options.maxWidthPx}`;
   if (ctx.mathCache.has(cacheKey)) {
-    return ctx.mathCache.get(cacheKey);
+    const cached = ctx.mathCache.get(cacheKey);
+    if (!cached.path) {
+      recordWarning(
+        ctx,
+        slideIndex,
+        "MATH_RENDER_FALLBACK",
+        `Fell back to Unicode math for display equation: ${cached.error}`,
+      );
+    }
+    return cached;
   }
 
   if (!ctx.mathRenderer) {
@@ -401,6 +442,303 @@ async function renderDisplayMathAsset(latex, options, ctx, slideIndex) {
     );
     return failed;
   }
+}
+
+function decodeSvgDataUri(dataUri) {
+  const commaIdx = dataUri.indexOf(",");
+  if (commaIdx === -1) return null;
+  const header = dataUri.slice(0, commaIdx);
+  const body = dataUri.slice(commaIdx + 1);
+  if (/;base64/i.test(header)) {
+    return Buffer.from(body, "base64").toString("utf-8");
+  }
+  try {
+    return decodeURIComponent(body);
+  } catch {
+    return body;
+  }
+}
+
+function readImageDimensionsFromBuffer(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 10) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A, IHDR width/height at offsets 16 and 20
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (
+    buf.length >= 10 &&
+    buf[0] === 0x47 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46
+  ) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    if (width > 0 && height > 0) return { width, height };
+  }
+
+  // JPEG: FF D8 followed by SOFn marker (FF C0..CF except C4, C8, CC)
+  if (buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 < buf.length) {
+      if (buf[offset] !== 0xff) break;
+      while (offset < buf.length && buf[offset] === 0xff) offset += 1;
+      if (offset >= buf.length) break;
+      const marker = buf[offset];
+      offset += 1;
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (offset + 2 > buf.length) break;
+      const segmentLen = buf.readUInt16BE(offset);
+      if (segmentLen < 2 || offset + segmentLen > buf.length) break;
+      const isSof =
+        marker >= 0xc0 &&
+        marker <= 0xcf &&
+        marker !== 0xc4 &&
+        marker !== 0xc8 &&
+        marker !== 0xcc;
+      if (isSof && segmentLen >= 7) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += segmentLen;
+    }
+  }
+
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 30 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8 " && buf.length >= 30) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8L" && buf.length >= 25) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunk === "VP8X" && buf.length >= 30) {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+
+  return null;
+}
+
+async function readImageDimensionsFromFile(filePath) {
+  try {
+    const buf = await readFile(filePath);
+    return readImageDimensionsFromBuffer(buf);
+  } catch {
+    return null;
+  }
+}
+
+function readImageDimensionsFromDataUri(dataUri) {
+  const match = dataUri.match(/^data:image\/[^;]+;base64,(.+)$/i);
+  if (!match) return null;
+  try {
+    const buf = Buffer.from(match[1], "base64");
+    return readImageDimensionsFromBuffer(buf);
+  } catch {
+    return null;
+  }
+}
+
+async function fetchRemoteImageAsSource(
+  url,
+  ctx,
+  slideIndex,
+  { warningCodeError, targetWidthPx, targetHeightPx },
+) {
+  if (ctx.remoteImageCache.has(url)) {
+    const cached = ctx.remoteImageCache.get(url);
+    if (cached.error) {
+      recordWarning(ctx, slideIndex, warningCodeError, cached.error);
+      return null;
+    }
+    if (cached.svgContent) {
+      const raster = await rasterizeSvgAsset(
+        { svgContent: cached.svgContent },
+        ctx,
+        slideIndex,
+        { width: targetWidthPx, height: targetHeightPx, label: url },
+      );
+      if (!raster.path) return null;
+      return {
+        imageInput: { path: raster.path },
+        width: raster.width,
+        height: raster.height,
+      };
+    }
+    return cached.source;
+  }
+
+  try {
+    const response = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!response.ok) {
+      const error = `Remote image fetch failed for "${url}": HTTP ${response.status}`;
+      ctx.remoteImageCache.set(url, { error });
+      recordWarning(ctx, slideIndex, warningCodeError, error);
+      return null;
+    }
+
+    const contentType = (response.headers.get("content-type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (!contentType.startsWith("image/")) {
+      const error = `Remote image "${url}" returned non-image content-type "${contentType || "unknown"}"`;
+      ctx.remoteImageCache.set(url, { error });
+      recordWarning(ctx, slideIndex, warningCodeError, error);
+      return null;
+    }
+
+    if (contentType === "image/svg+xml") {
+      const svgContent = await response.text();
+      ctx.remoteImageCache.set(url, { svgContent });
+      const raster = await rasterizeSvgAsset(
+        { svgContent },
+        ctx,
+        slideIndex,
+        { width: targetWidthPx, height: targetHeightPx, label: url },
+      );
+      if (!raster.path) return null;
+      return {
+        imageInput: { path: raster.path },
+        width: raster.width,
+        height: raster.height,
+      };
+    }
+
+    const buf = Buffer.from(await response.arrayBuffer());
+    const dims = readImageDimensionsFromBuffer(buf);
+    const dataUri = `data:${contentType};base64,${buf.toString("base64")}`;
+    const source = {
+      imageInput: { data: dataUri },
+      width: dims?.width || null,
+      height: dims?.height || null,
+    };
+    ctx.remoteImageCache.set(url, { source });
+    return source;
+  } catch (error) {
+    const msg = `Remote image fetch failed for "${url}": ${error?.message || "network error"}`;
+    ctx.remoteImageCache.set(url, { error: msg });
+    recordWarning(ctx, slideIndex, warningCodeError, msg);
+    return null;
+  }
+}
+
+/**
+ * Resolve any image source (local file, SVG, data: URI, or remote http(s): URL)
+ * into a safe pptxgenjs `{ path }` or `{ data }` payload plus natural dimensions.
+ * Never passes raw `data:` URIs via `{ path }` or raw remote URLs directly to pptxgenjs.
+ */
+async function resolveImageSource(
+  src,
+  ctx,
+  slideIndex,
+  { warningCodeMissing, warningCodeError, targetWidthPx, targetHeightPx },
+) {
+  if (!src || typeof src !== "string") return null;
+
+  if (isDataUri(src)) {
+    if (!/^data:image\//i.test(src)) {
+      recordWarning(
+        ctx,
+        slideIndex,
+        warningCodeError,
+        `Unsupported non-image data URI skipped`,
+      );
+      return null;
+    }
+    if (isSvgAsset(src)) {
+      const svgContent = decodeSvgDataUri(src);
+      if (!svgContent) {
+        recordWarning(
+          ctx,
+          slideIndex,
+          "SVG_RASTERIZE_FALLBACK",
+          "Could not decode SVG data URI",
+        );
+        return null;
+      }
+      const raster = await rasterizeSvgAsset(
+        { svgContent },
+        ctx,
+        slideIndex,
+        { width: targetWidthPx, height: targetHeightPx, label: "data:image/svg+xml" },
+      );
+      if (!raster.path) return null;
+      return {
+        imageInput: { path: raster.path },
+        width: raster.width,
+        height: raster.height,
+      };
+    }
+    const dims = readImageDimensionsFromDataUri(src);
+    return {
+      imageInput: { data: src },
+      width: dims?.width || null,
+      height: dims?.height || null,
+    };
+  }
+
+  if (isHttpUrl(src)) {
+    return fetchRemoteImageAsSource(src, ctx, slideIndex, {
+      warningCodeError,
+      targetWidthPx,
+      targetHeightPx,
+    });
+  }
+
+  const resolved = resolveAssetPath(src, ctx.baseDir);
+  if (!existsSync(resolved)) {
+    recordWarning(
+      ctx,
+      slideIndex,
+      warningCodeMissing,
+      `Image not found: "${src}" (resolved to ${resolved})`,
+    );
+    return null;
+  }
+
+  if (isSvgAsset(resolved)) {
+    const raster = await rasterizeSvgAsset(resolved, ctx, slideIndex, {
+      width: targetWidthPx,
+      height: targetHeightPx,
+      label: src,
+    });
+    if (!raster.path) return null;
+    return {
+      imageInput: { path: raster.path },
+      width: raster.width,
+      height: raster.height,
+    };
+  }
+
+  const dims = await readImageDimensionsFromFile(resolved);
+  return {
+    imageInput: { path: resolved },
+    width: dims?.width || null,
+    height: dims?.height || null,
+  };
 }
 
 function brandingExcluded(slideData, branding) {
@@ -449,48 +787,42 @@ function computeBrandingGeometry(branding, dims) {
 async function addBrandingImage(slide, branding, slideData, slideIndex, ctx) {
   if (!isBrandingActive(slideData, branding)) return;
 
-  const resolved = resolveAssetPath(branding.src, ctx.baseDir);
-  if (!isRemoteUrl(resolved) && !existsSync(resolved)) {
-    recordWarning(
-      ctx,
-      slideIndex,
-      "MISSING_BRANDING_LOGO",
-      `Branding logo not found: "${branding.src}" (resolved to ${resolved})`,
-    );
-    return;
+  const { sizeIn, marginIn, position } = computeBrandingGeometry(
+    branding,
+    ctx.dims,
+  );
+  const targetPx = Math.max(240, Math.round(sizeIn * 96));
+  const resolved = await resolveImageSource(branding.src, ctx, slideIndex, {
+    warningCodeMissing: "MISSING_BRANDING_LOGO",
+    warningCodeError: "BRANDING_LOAD_ERROR",
+    targetWidthPx: targetPx,
+    targetHeightPx: targetPx,
+  });
+  if (!resolved) return;
+
+  const { w: slideW, h: slideH } = ctx.dims;
+  let logoW = sizeIn;
+  let logoH =
+    resolved.width && resolved.height
+      ? sizeIn * (resolved.height / resolved.width)
+      : sizeIn;
+
+  const maxH = Math.max(0.5, slideH - 2 * marginIn);
+  if (logoH > maxH) {
+    const scale = maxH / logoH;
+    logoH = maxH;
+    logoW *= scale;
   }
 
-  const { x, y, box } = computeBrandingGeometry(branding, ctx.dims);
-  let imagePath = resolved;
-
-  if (isSvgAsset(resolved)) {
-    if (isRemoteUrl(resolved)) {
-      recordWarning(
-        ctx,
-        slideIndex,
-        "SVG_RASTERIZE_FALLBACK",
-        `Remote SVG branding logo cannot be rasterized offline: "${branding.src}"`,
-      );
-      return;
-    }
-    const targetPx = Math.max(128, Math.round(box * 96));
-    const raster = await rasterizeSvgAsset(resolved, ctx, slideIndex, {
-      width: targetPx,
-      height: targetPx,
-    });
-    if (!raster.path) {
-      return;
-    }
-    imagePath = raster.path;
-  }
+  const x = position.endsWith("right") ? slideW - marginIn - logoW : marginIn;
+  const y = position.startsWith("top") ? marginIn : slideH - marginIn - logoH;
 
   const opts = {
-    path: imagePath,
+    ...resolved.imageInput,
     x,
     y,
-    w: box,
-    h: box,
-    sizing: { type: "contain", w: box, h: box },
+    w: logoW,
+    h: logoH,
   };
   const opacity = branding.opacity == null ? 1 : branding.opacity;
   if (opacity < 1) opts.transparency = Math.round((1 - opacity) * 100);
@@ -519,43 +851,19 @@ async function applyBackground(slide, background, slideIndex, ctx) {
     return;
   }
 
-  const resolved = resolveAssetPath(background, ctx.baseDir);
-  if (!isRemoteUrl(resolved) && !existsSync(resolved)) {
-    recordWarning(
-      ctx,
-      slideIndex,
-      "MISSING_BACKGROUND_IMAGE",
-      `Background image not found: "${background}" (resolved to ${resolved})`,
-    );
+  const resolved = await resolveImageSource(background, ctx, slideIndex, {
+    warningCodeMissing: "MISSING_BACKGROUND_IMAGE",
+    warningCodeError: "BACKGROUND_LOAD_ERROR",
+    targetWidthPx: Math.round(ctx.dims.w * 96),
+    targetHeightPx: Math.round(ctx.dims.h * 96),
+  });
+  if (!resolved) {
     slide.background = { color: ctx.theme.bg };
     return;
   }
 
-  let bgPath = resolved;
-  if (isSvgAsset(resolved)) {
-    if (isRemoteUrl(resolved)) {
-      recordWarning(
-        ctx,
-        slideIndex,
-        "SVG_RASTERIZE_FALLBACK",
-        `Remote SVG background cannot be rasterized offline: "${background}"`,
-      );
-      slide.background = { color: ctx.theme.bg };
-      return;
-    }
-    const raster = await rasterizeSvgAsset(resolved, ctx, slideIndex, {
-      width: Math.round(ctx.dims.w * 96),
-      height: Math.round(ctx.dims.h * 96),
-    });
-    if (!raster.path) {
-      slide.background = { color: ctx.theme.bg };
-      return;
-    }
-    bgPath = raster.path;
-  }
-
   try {
-    slide.background = { path: bgPath };
+    slide.background = { ...resolved.imageInput };
   } catch (error) {
     recordWarning(
       ctx,
@@ -893,19 +1201,16 @@ async function renderDisplayMathBlock(slide, latex, styleOpts, rect, ctx) {
   );
 
   if (rendered.path) {
-    const placement = fitCenteredBox(
-      rect,
-      rendered.width,
-      rendered.height,
-      96,
-    );
+    const placement = fitCenteredBox(rect, rendered.width, rendered.height, {
+      dpi: 96,
+      maxScale: 1.35,
+    });
     slide.addImage({
       path: rendered.path,
       x: placement.x,
       y: placement.y,
       w: placement.w,
       h: placement.h,
-      sizing: { type: "contain", w: placement.w, h: placement.h },
     });
     return;
   }
@@ -941,16 +1246,23 @@ async function renderDisplayMathBlock(slide, latex, styleOpts, rect, ctx) {
 }
 
 /**
- * Center a rasterized image (such as a KaTeX equation) inside a target rect
- * without upscaling small equations excessively or distorting aspect ratio.
+ * Center a rasterized image inside a target rect while preserving its exact
+ * natural aspect ratio. Pass `maxScale: Infinity` for content images so they
+ * fill the available box cleanly; pass a finite `maxScale` (e.g. 1.35) for
+ * display math equations so short formulas are not overly enlarged.
  */
-function fitCenteredBox(rect, pxW, pxH, dpi = 96) {
+function fitCenteredBox(
+  rect,
+  pxW,
+  pxH,
+  { dpi = 96, maxScale = Infinity } = {},
+) {
   if (!pxW || !pxH || pxW <= 0 || pxH <= 0) {
     return { x: rect.x, y: rect.y, w: rect.w, h: rect.h };
   }
   const natW = pxW / dpi;
   const natH = pxH / dpi;
-  const scale = Math.min(rect.w / natW, rect.h / natH, 1.35);
+  const scale = Math.min(rect.w / natW, rect.h / natH, maxScale);
   const w = natW * scale;
   const h = natH * scale;
   return {
@@ -1063,70 +1375,38 @@ function flattenBullets(
 
 async function addImageElement(slide, element, rect, ctx) {
   if (!element.src) return;
-  const resolved = resolveAssetPath(element.src, ctx.baseDir);
   const imageH = Math.max(0.5, rect.h - (element.caption ? 0.4 : 0));
+  const resolved = await resolveImageSource(element.src, ctx, ctx.slideIndex, {
+    warningCodeMissing: "MISSING_IMAGE",
+    warningCodeError: "IMAGE_LOAD_ERROR",
+    targetWidthPx: Math.max(128, Math.round(rect.w * 96)),
+    targetHeightPx: Math.max(128, Math.round(imageH * 96)),
+  });
 
-  if (!isRemoteUrl(resolved) && !existsSync(resolved)) {
-    recordWarning(
-      ctx,
-      ctx.slideIndex,
-      "MISSING_IMAGE",
-      `Image not found: "${element.src}" (resolved to ${resolved})`,
-    );
+  if (!resolved) {
     renderMissingImagePlaceholder(slide, element, rect, imageH, ctx.theme);
   } else {
-    let imagePath = resolved;
-    let skipEmbed = false;
-
-    if (isSvgAsset(resolved)) {
-      if (isRemoteUrl(resolved)) {
-        recordWarning(
-          ctx,
-          ctx.slideIndex,
-          "SVG_RASTERIZE_FALLBACK",
-          `Remote SVG image cannot be rasterized offline: "${element.src}"`,
-        );
-        renderMissingImagePlaceholder(slide, element, rect, imageH, ctx.theme);
-        skipEmbed = true;
-      } else {
-        const raster = await rasterizeSvgAsset(resolved, ctx, ctx.slideIndex, {
-          width: Math.max(128, Math.round(rect.w * 96)),
-          height: Math.max(128, Math.round(imageH * 96)),
-        });
-        if (raster.path) {
-          imagePath = raster.path;
-        } else {
-          renderMissingImagePlaceholder(
-            slide,
-            element,
-            rect,
-            imageH,
-            ctx.theme,
-          );
-          skipEmbed = true;
-        }
-      }
-    }
-
-    if (!skipEmbed) {
-      try {
-        slide.addImage({
-          path: imagePath,
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: imageH,
-          sizing: { type: "contain", w: rect.w, h: imageH },
-        });
-      } catch (error) {
-        recordWarning(
-          ctx,
-          ctx.slideIndex,
-          "IMAGE_LOAD_ERROR",
-          `Failed to add image "${element.src}": ${error.message}`,
-        );
-        renderMissingImagePlaceholder(slide, element, rect, imageH, ctx.theme);
-      }
+    const boxRect = { x: rect.x, y: rect.y, w: rect.w, h: imageH };
+    const placement = fitCenteredBox(boxRect, resolved.width, resolved.height, {
+      dpi: 96,
+      maxScale: Infinity,
+    });
+    try {
+      slide.addImage({
+        ...resolved.imageInput,
+        x: placement.x,
+        y: placement.y,
+        w: placement.w,
+        h: placement.h,
+      });
+    } catch (error) {
+      recordWarning(
+        ctx,
+        ctx.slideIndex,
+        "IMAGE_LOAD_ERROR",
+        `Failed to add image "${element.src}": ${error.message}`,
+      );
+      renderMissingImagePlaceholder(slide, element, rect, imageH, ctx.theme);
     }
   }
 
@@ -1394,13 +1674,17 @@ async function addMermaidElement(slide, element, rect, ctx) {
         slideIndex: ctx.slideIndex,
       });
       if (pngPath) {
+        const dims = await readImageDimensionsFromFile(pngPath);
+        const placement = fitCenteredBox(rect, dims?.width, dims?.height, {
+          dpi: 96,
+          maxScale: Infinity,
+        });
         slide.addImage({
           path: pngPath,
-          x: rect.x,
-          y: rect.y,
-          w: rect.w,
-          h: rect.h,
-          sizing: { type: "contain", w: rect.w, h: rect.h },
+          x: placement.x,
+          y: placement.y,
+          w: placement.w,
+          h: placement.h,
         });
         return;
       }
@@ -1484,14 +1768,21 @@ function markdownToTextRuns(markdown, theme = null) {
   const pushTextWithMath = (text, state) => {
     if (!text) return;
     if (!mathTokenRegex || state.code) {
+      const restored =
+        mathTokenRegex && state.code
+          ? text.replace(mathTokenRegex, (full, idxStr) => {
+              const token = mathTokens[Number(idxStr)];
+              return token?.raw ?? full;
+            })
+          : text;
       const opts = {
         bold: state.bold,
         italic: state.italic,
         underline: state.underline ? { style: "sng" } : undefined,
         fontFace: state.code ? codeFont : undefined,
       };
-      if (state.color) opts.color = state.color;
-      runs.push({ text, options: opts });
+      if (state.color) opts.color = state.color.toUpperCase();
+      runs.push({ text: restored, options: opts });
       return;
     }
 
@@ -1506,7 +1797,7 @@ function markdownToTextRuns(markdown, theme = null) {
           italic: state.italic,
           underline: state.underline ? { style: "sng" } : undefined,
         };
-        if (state.color) opts.color = state.color;
+        if (state.color) opts.color = state.color.toUpperCase();
         runs.push({ text: plain, options: opts });
       }
       const token = mathTokens[Number(match[1])];
@@ -1518,7 +1809,7 @@ function markdownToTextRuns(markdown, theme = null) {
           underline: state.underline ? { style: "sng" } : undefined,
           fontFace: "Cambria Math",
         };
-        if (state.color) mathOpts.color = state.color;
+        if (state.color) mathOpts.color = state.color.toUpperCase();
         runs.push({ text: unicode, options: mathOpts });
       }
       lastIndex = match.index + match[0].length;
@@ -1531,7 +1822,7 @@ function markdownToTextRuns(markdown, theme = null) {
         italic: state.italic,
         underline: state.underline ? { style: "sng" } : undefined,
       };
-      if (state.color) opts.color = state.color;
+      if (state.color) opts.color = state.color.toUpperCase();
       runs.push({ text: trailing, options: opts });
     }
   };
@@ -1583,12 +1874,13 @@ function markdownToTextRuns(markdown, theme = null) {
         if (classList?.contains("markdown-alert-title")) {
           const titleText = (child.textContent || "").trim();
           if (titleText) {
+            const titleColor = state.alertPalette?.title || state.color;
             runs.push({
               text: `▎ ${titleText.toUpperCase()}`,
               options: {
                 bold: true,
                 italic: false,
-                color: state.alertPalette?.title || state.color,
+                color: titleColor ? titleColor.toUpperCase() : undefined,
                 breakLine: !lastChild,
               },
             });
@@ -1678,8 +1970,16 @@ function resolveAssetPath(src, baseDir) {
   return resolvePath(baseDir, src);
 }
 
+function isHttpUrl(src) {
+  return /^https?:\/\//i.test(src);
+}
+
+function isDataUri(src) {
+  return /^data:/i.test(src);
+}
+
 function isRemoteUrl(src) {
-  return /^https?:\/\//i.test(src) || /^data:/i.test(src);
+  return isHttpUrl(src) || isDataUri(src);
 }
 
 function normalizeHex(color) {

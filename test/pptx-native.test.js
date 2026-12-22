@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import JSZip from "jszip";
 import { exportNativePptx } from "../src/export/pptx-native.js";
+import { createPptxBrowserRenderers } from "../src/export/pptx-browser-helpers.js";
 import {
   containsMath,
   latexToUnicode,
@@ -109,6 +110,16 @@ test("pptx-math pure-Node unit tests", async (t) => {
     );
     assert.equal(latexToUnicode("\\sqrt{x^2 + 1}"), "√(x² + 1)");
     assert.equal(latexToUnicode("x \\in \\mathbb{R}^n"), "x ∈ ℝⁿ");
+    // Command-argument scripts, math wrappers, binomials, and matrix environments
+    assert.equal(latexToUnicode("x^\\frac{1}{2}"), "x^(1/2)");
+    assert.equal(latexToUnicode("x_\\text{max}"), "xₘₐₓ");
+    assert.equal(latexToUnicode("A^\\mathrm{T}"), "Aᵀ");
+    assert.equal(latexToUnicode("\\boldsymbol{\\beta}"), "β");
+    assert.equal(latexToUnicode("\\binom{n}{k}"), "C(n, k)");
+    assert.equal(
+      latexToUnicode("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"),
+      "(a b\nc d)",
+    );
   });
 });
 
@@ -288,37 +299,46 @@ test("native pptx exporter", async (t) => {
     const slide2Xml = await getSlideXml(zip, 2); // tip, warning, important
     const slide3Xml = await getSlideXml(zip, 3); // note, info
 
-    const expectedBorders = {
-      tip: "059669",
-      warning: "F59E0B",
-      important: "DC2626",
-      note: "3B82F6",
-      info: "6366F1",
+    const extractCalloutShapes = (xml) =>
+      Array.from(xml.matchAll(/<p:sp>[\s\S]*?<\/p:sp>/g))
+        .map((m) => m[0])
+        .filter((sp) => sp.includes('prst="roundRect"'));
+
+    const slide2Callouts = extractCalloutShapes(slide2Xml);
+    const slide3Callouts = extractCalloutShapes(slide3Xml);
+    assert.equal(slide2Callouts.length, 3, "slide 2 should have 3 callout shapes");
+    assert.equal(slide3Callouts.length, 2, "slide 3 should have 2 callout shapes");
+
+    const assertCalloutPalette = (shapeXml, label, expectedBg, expectedBorder) => {
+      const spPr = shapeXml.match(/<p:spPr>[\s\S]*?<\/p:spPr>/)?.[0] || "";
+      const fillMatch = spPr.match(/<a:solidFill><a:srgbClr val="([0-9A-F]{6})"/);
+      const lineMatch = spPr.match(/<a:ln\b[\s\S]*?<a:srgbClr val="([0-9A-F]{6})"/);
+      assert.equal(
+        fillMatch?.[1],
+        expectedBg,
+        `${label} callout fill should be ${expectedBg}`,
+      );
+      assert.equal(
+        lineMatch?.[1],
+        expectedBorder,
+        `${label} callout border should be ${expectedBorder}`,
+      );
     };
 
-    assert.ok(
-      slide2Xml.includes(`<a:srgbClr val="${expectedBorders.tip}"/>`),
-      "tip callout should emit distinct emerald accent 059669",
-    );
-    assert.ok(
-      slide2Xml.includes(`<a:srgbClr val="${expectedBorders.warning}"/>`),
-      "warning callout should emit distinct amber accent F59E0B",
-    );
-    assert.ok(
-      slide2Xml.includes(`<a:srgbClr val="${expectedBorders.important}"/>`),
-      "important callout should emit distinct red accent DC2626",
-    );
-    assert.ok(
-      slide3Xml.includes(`<a:srgbClr val="${expectedBorders.note}"/>`),
-      "note callout should emit distinct blue accent 3B82F6",
-    );
-    assert.ok(
-      slide3Xml.includes(`<a:srgbClr val="${expectedBorders.info}"/>`),
-      "info callout should emit distinct indigo accent 6366F1",
-    );
+    const expected = [
+      { shape: slide2Callouts[0], label: "tip", bg: "ECFDF5", border: "059669" },
+      { shape: slide2Callouts[1], label: "warning", bg: "FFFBEB", border: "F59E0B" },
+      { shape: slide2Callouts[2], label: "important", bg: "FEF2F2", border: "DC2626" },
+      { shape: slide3Callouts[0], label: "note", bg: "EFF6FF", border: "3B82F6" },
+      { shape: slide3Callouts[1], label: "info", bg: "EEF2FF", border: "6366F1" },
+    ];
 
-    const uniqueColors = new Set(Object.values(expectedBorders));
-    assert.equal(uniqueColors.size, 5, "all 5 schema callout types must have distinct accents");
+    for (const item of expected) {
+      assertCalloutPalette(item.shape, item.label, item.bg, item.border);
+    }
+
+    const uniqueBorders = new Set(expected.map((e) => e.border));
+    assert.equal(uniqueBorders.size, 5, "all 5 schema callout types must have distinct borders");
   });
 
   await t.test("markdown-math-demo converts inline math, styles GitHub alerts, and splits display math across sub-rects", async () => {
@@ -364,10 +384,10 @@ test("native pptx exporter", async (t) => {
       );
       assert.ok(
         mediaFiles.length >= 3,
-        `expected >=3 rasterized KaTeX display math PNGs, got ${mediaFiles.length}`,
+        `expected >=3 rasterized KaTeX display math PNG images, got ${mediaFiles.length}`,
       );
       assert.ok(slide2Xml.includes("<p:pic>"), "slide 2 should embed display math PNG");
-      assert.ok(slide3Xml.includes("<p:pic>"), "slide 3 should embed display math PNGs");
+      assert.ok(slide3Xml.includes("<p:pic>"), "slide 3 should embed display math PNG images");
 
       // Verify vertical sub-rect placement on slide 2: fenced code box sits above math PNG without overlap
       const codeShape = Array.from(slide2Xml.matchAll(/<p:sp>[\s\S]*?<\/p:sp>/g)).find(
@@ -501,7 +521,24 @@ test("native pptx exporter", async (t) => {
         (f) => f.startsWith("ppt/media/") && f.endsWith(".png"),
       );
       assert.ok(pngMedia.length >= 1, "SVG branding logo should be rasterized and embedded as PNG");
-      assert.ok(xml.includes("<p:pic>"), "slide should contain embedded branding image");
+      const picMatch = xml.match(/<p:pic>[\s\S]*?<\/p:pic>/);
+      assert.ok(picMatch, "slide should contain embedded branding image");
+
+      const logoOff = picMatch[0].match(/<a:off x="(\d+)" y="(\d+)"\/>/);
+      const logoExt = picMatch[0].match(/<a:ext cx="(\d+)" cy="(\d+)"\/>/);
+      assert.ok(logoOff && logoExt, "branding image should have position and extents");
+      const logoXIn = Number(logoOff[1]) / 914400;
+      const logoWIn = Number(logoExt[1]) / 914400;
+      const logoHIn = Number(logoExt[2]) / 914400;
+      const aspectRatio = logoWIn / logoHIn;
+      assert.ok(
+        Math.abs(aspectRatio - 3.0) <= 0.2,
+        `120x40 branding logo aspect ratio should stay near 3.0 (got ${aspectRatio.toFixed(2)})`,
+      );
+      assert.ok(
+        logoXIn + logoWIn <= footerXIn,
+        `branding logo right edge (${(logoXIn + logoWIn).toFixed(3)}in) must not overlap footer x (${footerXIn.toFixed(3)}in)`,
+      );
       assert.equal(result.warnings.length, 0);
     } else {
       assert.ok(
@@ -747,14 +784,154 @@ test("native pptx exporter", async (t) => {
     const missingImgWarnings = result.warnings.filter(
       (w) => w.code === "MISSING_IMAGE",
     );
-    assert.ok(
-      missingImgWarnings.length >= 6,
-      `expected >=6 MISSING_IMAGE warnings on week-01-course.json, got ${missingImgWarnings.length}`,
+    assert.equal(
+      missingImgWarnings.length,
+      6,
+      `expected exactly 6 MISSING_IMAGE warnings on week-01-course.json, got ${missingImgWarnings.length}`,
     );
     for (const w of missingImgWarnings) {
       assert.equal(typeof w.slideIndex, "number");
       assert.equal(typeof w.message, "string");
       assert.ok(w.message.length > 0);
+    }
+  });
+
+  await t.test("handles data: URIs safely via { data } and degrades cleanly on unreachable remote images without throwing", async () => {
+    const sampleBytes = await readFile("examples/assets/sample-1.jpg");
+    const jpegDataUri = `data:image/jpeg;base64,${sampleBytes.toString("base64")}`;
+    const unreachableUrl = "http://127.0.0.1:1/unreachable-image.png";
+
+    const deckPath = join(tempDir, "remote-and-data-uri.json");
+    const deck = {
+      presentation: {
+        metadata: {
+          title: "Data URI & Remote Image Safety",
+          theme: "dark",
+          aspectRatio: "16:9",
+        },
+        slides: [
+          {
+            id: "data-uri-slide",
+            layout: "single-column",
+            background: jpegDataUri,
+            elements: [
+              {
+                type: "image",
+                src: jpegDataUri,
+                position: { area: "content" },
+              },
+              {
+                type: "text",
+                content: "Raw HTML code <code>$E=mc^2$</code> preserves math syntax.",
+                position: { area: "footer" },
+              },
+            ],
+          },
+          {
+            id: "remote-fail-1",
+            layout: "single-column",
+            background: unreachableUrl,
+            elements: [
+              {
+                type: "image",
+                src: unreachableUrl,
+                position: { area: "content" },
+              },
+            ],
+          },
+          {
+            id: "remote-fail-2",
+            layout: "single-column",
+            elements: [
+              {
+                type: "image",
+                src: unreachableUrl,
+                position: { area: "content" },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    await writeFile(deckPath, JSON.stringify(deck, null, 2), "utf-8");
+
+    const output = join(tempDir, "remote-and-data-uri.pptx");
+    const result = await exportNativePptx({
+      presentationPath: deckPath,
+      outputPath: output,
+    });
+
+    const zip = await readPptxZip(output);
+    const slide1Xml = await getSlideXml(zip, 1);
+    const slide2Xml = await getSlideXml(zip, 2);
+
+    assert.ok(slide1Xml.includes("<p:bg><p:bgPr><a:blipFill"), "data: URI background should embed cleanly");
+    assert.ok(slide1Xml.includes("<p:pic>"), "data: URI content image should embed cleanly");
+    assert.ok(
+      extractTextContent(slide1Xml).includes("$E=mc^2$"),
+      "HTML <code>$E=mc^2$</code> should restore raw source rather than leaking placeholder tokens",
+    );
+    assert.ok(
+      slide2Xml.includes('<a:srgbClr val="0F172A"/>'),
+      "unreachable remote background should fall back to dark theme background",
+    );
+
+    // Cached remote failures should still emit warnings for each affected slide (slide 2 bg+img, slide 3 img)
+    assert.ok(
+      result.warnings.some((w) => w.slideIndex === 1 && w.code === "BACKGROUND_LOAD_ERROR"),
+      "slide 2 should record BACKGROUND_LOAD_ERROR for unreachable remote background",
+    );
+    assert.ok(
+      result.warnings.some((w) => w.slideIndex === 1 && w.code === "IMAGE_LOAD_ERROR"),
+      "slide 2 should record IMAGE_LOAD_ERROR for unreachable remote image",
+    );
+    assert.ok(
+      result.warnings.some((w) => w.slideIndex === 2 && w.code === "IMAGE_LOAD_ERROR"),
+      "slide 3 should also record IMAGE_LOAD_ERROR even on cached remote failure",
+    );
+  });
+
+  await t.test("createPptxBrowserRenderers validates invalid LaTeX/SVG and cleans up temp files on close()", async () => {
+    if (!hasLocalChrome()) return;
+
+    const renderers = createPptxBrowserRenderers();
+    try {
+      const validMath = await renderers.mathRenderer({
+        latex: "\\int_0^1 x^2\\,dx = \\frac{1}{3}",
+        color: "1E293B",
+      });
+      assert.ok(validMath.path && existsSync(validMath.path), "valid KaTeX render should produce a PNG file");
+
+      const invalidMath = await renderers.mathRenderer({
+        latex: "\\invalidcommandthatdoesnotexist{1}",
+        color: "1E293B",
+      });
+      assert.equal(invalidMath.path, null, "invalid LaTeX should fail with throwOnError: true");
+      assert.ok(invalidMath.error, "invalid LaTeX should return a diagnostic error message");
+
+      const malformedSvg = await renderers.svgRenderer({
+        svgContent: "<not-valid-svg<<<",
+        width: 120,
+        height: 40,
+      });
+      assert.equal(malformedSvg.path, null, "malformed SVG should fail naturalWidth check");
+      assert.ok(malformedSvg.error, "malformed SVG should return an error message");
+
+      const savedMathPath = validMath.path;
+      await renderers.close();
+      assert.equal(
+        existsSync(savedMathPath),
+        false,
+        "close() must remove temp directory and generated PNG files",
+      );
+
+      // Idempotent close & closed-renderer guard
+      await renderers.close();
+      const afterClose = await renderers.mathRenderer({ latex: "x^2" });
+      assert.equal(afterClose.path, null);
+      assert.ok(afterClose.error);
+    } finally {
+      await renderers.close();
     }
   });
 });

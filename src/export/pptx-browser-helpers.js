@@ -132,14 +132,22 @@ export function createPptxBrowserRenderers({
     return tempDir;
   }
 
-  async function svgRenderer({ svgPath, width = 480, height = 480 }) {
+  async function svgRenderer({
+    svgPath = null,
+    svgContent = null,
+    width = 480,
+    height = 480,
+  }) {
     const { page: activePage, error } = await ensurePage();
     if (!activePage) {
       return { path: null, error };
     }
 
     try {
-      const svgText = await readFile(svgPath, "utf-8");
+      const svgText =
+        typeof svgContent === "string"
+          ? svgContent
+          : await readFile(svgPath, "utf-8");
       const targetW = Math.max(32, Math.min(2000, Math.round(width)));
       const targetH = Math.max(32, Math.min(2000, Math.round(height)));
       const dims = extractSvgDimensions(svgText, targetW, targetH);
@@ -168,15 +176,28 @@ export function createPptxBrowserRenderers({
 </html>`;
 
       await activePage.setContent(html, { waitUntil: "load" });
-      await activePage.evaluate(async () => {
+      const loadStatus = await activePage.evaluate(async () => {
         const img = document.getElementById("svg-target");
-        if (img && !img.complete) {
+        if (!img) return { loaded: false, naturalWidth: 0, naturalHeight: 0 };
+        if (!img.complete) {
           await new Promise((resolveImg) => {
             img.addEventListener("load", resolveImg, { once: true });
             img.addEventListener("error", resolveImg, { once: true });
           });
         }
+        return {
+          loaded: img.complete && img.naturalWidth > 0 && img.naturalHeight > 0,
+          naturalWidth: img.naturalWidth,
+          naturalHeight: img.naturalHeight,
+        };
       });
+
+      if (!loadStatus.loaded) {
+        return {
+          path: null,
+          error: "SVG failed to decode (naturalWidth === 0)",
+        };
+      }
 
       const target = await activePage.$("#svg-target");
       if (!target) {
@@ -216,17 +237,21 @@ export function createPptxBrowserRenderers({
       const katexCss = await loadInlinedKatexCss();
       const renderedHtml = katex.renderToString(latex, {
         displayMode: true,
-        throwOnError: false,
+        throwOnError: true,
         output: "html",
       });
 
       const safeColor = /^[0-9A-Fa-f]{6}$/.test(color) ? color : "1E293B";
       const safeFontSize = Math.max(14, Math.min(64, Math.round(fontSize)));
-      const safeMaxWidth = Math.max(240, Math.min(1800, Math.round(maxWidthPx)));
+      const initialViewportWidth = Math.max(
+        1400,
+        Math.min(2400, Math.round(maxWidthPx) + 128),
+      );
+      const initialViewportHeight = 600;
 
       await activePage.setViewport({
-        width: safeMaxWidth + 64,
-        height: 600,
+        width: initialViewportWidth,
+        height: initialViewportHeight,
         deviceScaleFactor,
       });
 
@@ -243,10 +268,10 @@ export function createPptxBrowserRenderers({
       }
       #math-host {
         display: inline-block;
+        width: max-content;
         padding: 8px 14px;
         color: #${safeColor};
         font-size: ${safeFontSize}px;
-        max-width: ${safeMaxWidth}px;
         background: transparent;
       }
       #math-host .katex-display {
@@ -273,9 +298,24 @@ export function createPptxBrowserRenderers({
         return { path: null, error: "KaTeX display element not found" };
       }
 
-      const box = await target.boundingBox();
+      let box = await target.boundingBox();
       if (!box || box.width < 1 || box.height < 1) {
         return { path: null, error: "KaTeX equation rendered with empty box" };
+      }
+
+      // Widen viewport if equation exceeds initial viewport so wide equations are never cropped
+      const neededWidth = Math.ceil(box.x + box.width + 48);
+      const neededHeight = Math.ceil(box.y + box.height + 48);
+      if (
+        neededWidth > initialViewportWidth ||
+        neededHeight > initialViewportHeight
+      ) {
+        await activePage.setViewport({
+          width: Math.max(initialViewportWidth, neededWidth),
+          height: Math.max(initialViewportHeight, neededHeight),
+          deviceScaleFactor,
+        });
+        box = (await target.boundingBox()) || box;
       }
 
       const dir = await ensureTempDir();

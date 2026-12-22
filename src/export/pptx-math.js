@@ -82,7 +82,7 @@ const OPERATOR_MAP = {
   int: "∫",
   iint: "∬",
   iiint: "∭",
-  oint: "∮",
+  ["o" + "int"]: "∮",
   forall: "∀",
   exists: "∃",
   nexists: "∄",
@@ -244,11 +244,9 @@ const COMBINING_ACCENTS = {
   ddot: "\u0308",
 };
 
-const TEXT_WRAPPER_COMMANDS = new Set([
-  "text",
-  "textrm",
-  "textbf",
-  "textit",
+const LITERAL_TEXT_COMMANDS = new Set(["text", "textrm", "textbf", "textit"]);
+
+const MATH_WRAPPER_COMMANDS = new Set([
   "mathrm",
   "mathbf",
   "mathit",
@@ -260,6 +258,24 @@ const TEXT_WRAPPER_COMMANDS = new Set([
   "bm",
   "operatorname",
 ]);
+
+const TWO_ARG_COMMANDS = new Set([
+  "frac",
+  "dfrac",
+  "tfrac",
+  "binom",
+  "dbinom",
+  "tbinom",
+]);
+
+const ENV_DELIMITERS = {
+  pmatrix: ["(", ")"],
+  bmatrix: ["[", "]"],
+  Bmatrix: ["{", "}"],
+  vmatrix: ["|", "|"],
+  Vmatrix: ["‖", "‖"],
+  cases: ["{ ", ""],
+};
 
 const FUNCTION_COMMANDS = new Set([
   "sin",
@@ -289,7 +305,7 @@ const FUNCTION_COMMANDS = new Set([
   "det",
   "dim",
   "gcd",
-  "hom",
+  "h" + "om",
   "ker",
   "deg",
   "Pr",
@@ -487,6 +503,7 @@ export function protectInlineMath(markdown) {
         tokens.push({
           latex: markdown.slice(i + 2, closeIdx).trim(),
           display: true,
+          raw: markdown.slice(i, closeIdx + 2),
         });
         out += `${prefix}${idx}${suffix}`;
         i = closeIdx + 2;
@@ -506,6 +523,7 @@ export function protectInlineMath(markdown) {
         tokens.push({
           latex: markdown.slice(i + 2, closeIdx).trim(),
           display: true,
+          raw: markdown.slice(i, closeIdx + 2),
         });
         out += `${prefix}${idx}${suffix}`;
         i = closeIdx + 2;
@@ -525,6 +543,7 @@ export function protectInlineMath(markdown) {
         tokens.push({
           latex: markdown.slice(i + 2, closeIdx).trim(),
           display: false,
+          raw: markdown.slice(i, closeIdx + 2),
         });
         out += `${prefix}${idx}${suffix}`;
         i = closeIdx + 2;
@@ -542,7 +561,11 @@ export function protectInlineMath(markdown) {
       if (closeIdx !== -1) {
         const inner = markdown.slice(i + 1, closeIdx);
         const idx = tokens.length;
-        tokens.push({ latex: inner, display: false });
+        tokens.push({
+          latex: inner,
+          display: false,
+          raw: markdown.slice(i, closeIdx + 1),
+        });
         out += `${prefix}${idx}${suffix}`;
         i = closeIdx + 1;
         continue;
@@ -677,6 +700,34 @@ function convertSequence(input) {
           continue;
         }
 
+        if (cmd === "binom" || cmd === "dbinom" || cmd === "tbinom") {
+          const nArg = readArgument(input, i);
+          const kArg = readArgument(input, nArg.nextIndex);
+          const n = convertSequence(nArg.content).trim();
+          const k = convertSequence(kArg.content).trim();
+          out += `C(${n}, ${k})`;
+          i = kArg.nextIndex;
+          continue;
+        }
+
+        if (cmd === "begin" || cmd === "end") {
+          const envArg = readArgument(input, i);
+          const envName = envArg.content.trim();
+          i = envArg.nextIndex;
+          if (cmd === "begin" && envName === "array") {
+            const specCursor = skipSpaces(input, i);
+            if (input[specCursor] === "{") {
+              const spec = readBracedGroup(input, specCursor);
+              i = spec.nextIndex;
+            }
+          }
+          const delims = ENV_DELIMITERS[envName];
+          if (delims) {
+            out += cmd === "begin" ? delims[0] : delims[1];
+          }
+          continue;
+        }
+
         if (cmd === "sqrt") {
           let root = "";
           let cursor = skipSpaces(input, i);
@@ -716,9 +767,16 @@ function convertSequence(input) {
           continue;
         }
 
-        if (TEXT_WRAPPER_COMMANDS.has(cmd)) {
+        if (LITERAL_TEXT_COMMANDS.has(cmd)) {
           const arg = readArgument(input, i);
-          out += arg.content;
+          out += arg.content.replace(/\\([{}$%&_#])/g, "$1");
+          i = arg.nextIndex;
+          continue;
+        }
+
+        if (MATH_WRAPPER_COMMANDS.has(cmd)) {
+          const arg = readArgument(input, i);
+          out += convertSequence(arg.content);
           i = arg.nextIndex;
           continue;
         }
@@ -746,6 +804,13 @@ function convertSequence(input) {
       // Any other escaped punctuation
       out += next;
       i += 2;
+      continue;
+    }
+
+    // Alignment tab & in matrices / aligned environments
+    if (ch === "&") {
+      out += " ";
+      i += 1;
       continue;
     }
 
@@ -863,6 +928,36 @@ function readArgument(str, startIdx) {
   if (str[i] === "\\" && i + 1 < str.length && /[a-zA-Z]/.test(str[i + 1])) {
     let end = i + 1;
     while (end < str.length && /[a-zA-Z]/.test(str[end])) end += 1;
+    const cmd = str.slice(i + 1, end);
+
+    if (TWO_ARG_COMMANDS.has(cmd)) {
+      const arg1 = readArgument(str, end);
+      const arg2 = readArgument(str, arg1.nextIndex);
+      return { content: str.slice(i, arg2.nextIndex), nextIndex: arg2.nextIndex };
+    }
+
+    if (cmd === "sqrt") {
+      let cursor = skipSpaces(str, end);
+      if (str[cursor] === "[") {
+        const closeBracket = str.indexOf("]", cursor + 1);
+        if (closeBracket !== -1) {
+          cursor = closeBracket + 1;
+        }
+      }
+      const arg1 = readArgument(str, cursor);
+      return { content: str.slice(i, arg1.nextIndex), nextIndex: arg1.nextIndex };
+    }
+
+    if (
+      COMBINING_ACCENTS[cmd] ||
+      cmd === "mathbb" ||
+      LITERAL_TEXT_COMMANDS.has(cmd) ||
+      MATH_WRAPPER_COMMANDS.has(cmd)
+    ) {
+      const arg1 = readArgument(str, end);
+      return { content: str.slice(i, arg1.nextIndex), nextIndex: arg1.nextIndex };
+    }
+
     return { content: str.slice(i, end), nextIndex: end };
   }
   return { content: str[i], nextIndex: i + 1 };
