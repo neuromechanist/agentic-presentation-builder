@@ -47,6 +47,26 @@ jobs:
           rm -rf site/viewer
           cp -r dist site/viewer
           cp -r examples site/viewer/examples
+          node --input-type=module -e '
+            import { existsSync } from "node:fs";
+            import { resolve } from "node:path";
+            import { EXAMPLE_DECK_GALLERY } from "./src/utils/example-gallery.js";
+
+            const viewerRoot = resolve("site/viewer");
+            const indexPath = resolve(viewerRoot, "index.html");
+            if (!existsSync(indexPath)) {
+              throw new Error(`Missing built viewer entrypoint: ${indexPath}`);
+            }
+
+            for (const entry of EXAMPLE_DECK_GALLERY) {
+              const target = resolve(viewerRoot, entry.path);
+              if (!existsSync(target)) {
+                throw new Error(`Missing gallery example in site/viewer: ${entry.path}`);
+              }
+            }
+
+            console.log(`Verified site/viewer/index.html and ${EXAMPLE_DECK_GALLERY.length} gallery examples.`);
+          '
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

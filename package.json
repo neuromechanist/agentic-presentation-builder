@@ -13,6 +13,7 @@
     "preview": "vite preview",
     "present": "node scripts/present.js",
     "export": "node scripts/export.js",
+    "pack:deck": "node scripts/pack.js",
     "shoot": "node scripts/shoot.js",
     "docs:serve": "uvx --with-requirements docs/requirements.txt mkdocs serve",
     "docs:build": "uvx --with-requirements docs/requirements.txt mkdocs build --strict",
@@ -40,6 +41,7 @@
     "ajv": "^8.12.0",
     "dompurify": "^3.0.6",
     "jsdom": "^23.0.0",
+    "jszip": "^3.10.1",
     "katex": "^0.16.9",
     "marked": "^11.0.0",
     "mermaid": "^10.6.1",
@@ -50,7 +52,9 @@
     "vite": "^5.0.0"
   },
   "devDependencies": {
-    "eslint": "^8.55.0",
+    "@eslint/js": "^9.20.0",
+    "eslint": "^9.20.0",
+    "globals": "^15.15.0",
     "prettier": "^3.1.1"
   }
 }

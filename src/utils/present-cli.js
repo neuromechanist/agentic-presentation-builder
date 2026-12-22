@@ -1,8 +1,14 @@
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isLocalAssetReference } from "./deck-archive.js";
+
+const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+const CSS_IMAGE_FUNCTION_PATTERN = /^(?:url|image-set|-webkit-image-set)\s*\(/i;
 
 export const DEFAULT_PRESENTATION_ROUTE = "/__agentic__/presentation.json";
+export const DEFAULT_CANONICAL_PRESENTATION_ROUTE =
+  "/__agentic__/canonical-presentation.json";
 export const DEFAULT_ASSET_ROUTE = "/__agentic__/asset";
 
 export function parsePresentCliArgs(argv) {
@@ -87,6 +93,7 @@ export function rewritePresentationAssetPaths(presentationData, deckPath) {
   const deckDirectory = dirname(deckPath);
   const assetIdsByPath = new Map();
   const assetFiles = new Map();
+  const assetUrlByPath = {};
   const clonedPresentation = structuredClone(presentationData);
 
   const brandingLogo =
@@ -97,16 +104,21 @@ export function rewritePresentationAssetPaths(presentationData, deckPath) {
       deckDirectory,
       assetIdsByPath,
       assetFiles,
+      assetUrlByPath,
     );
   }
 
   for (const slide of clonedPresentation.presentation?.slides || []) {
-    slide.background = registerAsset(
-      slide.background,
-      deckDirectory,
-      assetIdsByPath,
-      assetFiles,
-    );
+    if (slide.background) {
+      slide.background = registerAsset(
+        slide.background,
+        deckDirectory,
+        assetIdsByPath,
+        assetFiles,
+        assetUrlByPath,
+        { isBackground: true },
+      );
+    }
 
     for (const element of slide.elements || []) {
       if (element.type === "image") {
@@ -115,6 +127,7 @@ export function rewritePresentationAssetPaths(presentationData, deckPath) {
           deckDirectory,
           assetIdsByPath,
           assetFiles,
+          assetUrlByPath,
         );
       }
     }
@@ -122,6 +135,7 @@ export function rewritePresentationAssetPaths(presentationData, deckPath) {
 
   return {
     assetFiles,
+    assetUrlByPath,
     presentationData: clonedPresentation,
   };
 }
@@ -135,8 +149,17 @@ export function buildPresentationUrl(
   return url.toString();
 }
 
-function registerAsset(assetPath, deckDirectory, assetIdsByPath, assetFiles) {
-  const resolvedPath = resolvePresentationAssetPath(assetPath, deckDirectory);
+function registerAsset(
+  assetPath,
+  deckDirectory,
+  assetIdsByPath,
+  assetFiles,
+  assetUrlByPath,
+  { isBackground = false } = {},
+) {
+  const resolvedPath = resolvePresentationAssetPath(assetPath, deckDirectory, {
+    isBackground,
+  });
 
   if (!resolvedPath) {
     return assetPath;
@@ -151,45 +174,66 @@ function registerAsset(assetPath, deckDirectory, assetIdsByPath, assetFiles) {
   }
 
   const assetName = encodeURIComponent(basename(resolvedPath));
-  return `${DEFAULT_ASSET_ROUTE}/${assetId}/${assetName}`;
+  const servedUrl = `${DEFAULT_ASSET_ROUTE}/${assetId}/${assetName}`;
+  assetUrlByPath[assetPath] = servedUrl;
+  return servedUrl;
 }
 
-export function resolvePresentationAssetPath(assetPath, deckDirectory) {
-  if (typeof assetPath !== "string" || assetPath.length === 0) {
+export function resolvePresentationAssetPath(
+  assetPath,
+  deckDirectory,
+  { isBackground = false } = {},
+) {
+  if (!isLocalAssetReference(assetPath, { isBackground })) {
     return null;
   }
 
-  if (assetPath.startsWith("#") || assetPath.startsWith("//")) {
+  const trimmed = assetPath.trim();
+  if (isBackground && CSS_IMAGE_FUNCTION_PATTERN.test(trimmed)) {
     return null;
   }
 
-  if (assetPath.startsWith("file://")) {
-    const filePath = fileURLToPath(assetPath);
-    return existsSync(filePath) ? resolve(filePath) : null;
+  if (trimmed.startsWith("file://")) {
+    try {
+      const filePath = fileURLToPath(trimmed);
+      return isExistingFile(filePath) ? resolve(filePath) : null;
+    } catch {
+      return null;
+    }
   }
 
-  if (hasRemoteProtocol(assetPath)) {
+  if (isAbsolute(trimmed)) {
+    if (isExistingFile(trimmed)) {
+      return resolve(trimmed);
+    }
+
+    if (trimmed.startsWith("/")) {
+      const relative = trimmed.replace(/^\/+/, "");
+      const candidates = [
+        resolve(deckDirectory, relative),
+        resolve(deckDirectory, "..", relative),
+        resolve(PACKAGE_ROOT, relative),
+        resolve(process.cwd(), relative),
+      ];
+      for (const candidate of candidates) {
+        if (isExistingFile(candidate)) {
+          return candidate;
+        }
+      }
+    }
+
     return null;
   }
 
-  if (isAbsolute(assetPath)) {
-    return existsSync(assetPath) ? resolve(assetPath) : null;
-  }
-
-  return resolve(deckDirectory, assetPath);
+  return resolve(deckDirectory, trimmed);
 }
 
-function hasRemoteProtocol(value) {
-  if (/^[a-zA-Z]:[\\/]/.test(value)) {
+function isExistingFile(filePath) {
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
     return false;
   }
-
-  const protocolMatch = value.match(/^([a-zA-Z][a-zA-Z\d+.-]*):/);
-  if (!protocolMatch) {
-    return false;
-  }
-
-  return protocolMatch[1] !== "file";
 }
 
 function parsePort(value) {

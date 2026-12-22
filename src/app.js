@@ -7,9 +7,14 @@ import Reveal from "reveal.js";
 import { buildPresentation } from "./index-browser.js";
 import { validatePresentation } from "./validator/index.js";
 import {
+  DEFAULT_ARCHIVE_MAX_BYTES,
+  DEFAULT_ARCHIVE_MAX_FILES,
   createImportedDeckFileCatalog,
+  parseDeckArchive,
   rewriteImportedPresentationAssetPaths,
 } from "./utils/local-deck.js";
+import { isLocalAssetReference } from "./utils/deck-archive.js";
+import { EXAMPLE_DECK_GALLERY } from "./utils/example-gallery.js";
 import { markdownToHtml } from "./utils/markdown-browser.js";
 import {
   buildRecommendations,
@@ -18,12 +23,18 @@ import {
   getFitSeverity,
   toIssueKey,
 } from "./utils/fit-guidance.js";
+import { createSlideOverview } from "./utils/slide-overview.js";
+import { createDeckEditorStore } from "./editor/deck-state.js";
+import { createCompanionEditor } from "./editor/editor-ui.js";
 
 // Get presentation path from URL parameter or fall back to the local deck launcher
 const params = new URLSearchParams(window.location.search);
 let presentationPath = params.get("presentation");
 const exportMode = normalizeExportMode(params.get("export"));
 const isExportMode = exportMode !== null;
+const isVideoExport = exportMode === "video";
+const isVideoFragmentsEnabled =
+  isVideoExport && params.get("fragments") !== "0";
 const PRESENTATION_MODE_STORAGE_KEY = "agentic-presentation-mode";
 const WARNINGS_VISIBILITY_STORAGE_KEY = "agentic-presentation-warnings";
 const presentationRole = getPresentationRole();
@@ -37,17 +48,40 @@ let latestPresentationAudit = null;
 let presentationModeEnabled = getInitialPresentationMode();
 let warningsVisible = getInitialWarningsVisibility();
 let revealInstance = null;
+let slideOverviewInstance = null;
+let companionEditorInstance = null;
+let hotReloadToken = 0;
+let activeScheduleLayoutAudit = null;
+let activeAuditControls = null;
+let escapeAndOverviewShortcutsBound = false;
 let presentationSyncChannel = null;
 let presenterSlides = [];
 let latestPresenterState = { indexh: 0, indexv: 0, indexf: -1 };
 let latestPresenterNextState = { indexh: 0, indexv: 0, indexf: -1 };
 let presenterLivePreviewPollId = null;
 let localDeckObjectUrls = [];
+let localDeckObjectUrlCache = new Map();
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-let launcherPreservedState = { activeTab: "folder", pastedText: "" };
+const MAX_ARCHIVE_BYTES = DEFAULT_ARCHIVE_MAX_BYTES;
+const MAX_LOCAL_FILES = DEFAULT_ARCHIVE_MAX_FILES;
+const CSS_IMAGE_FUNCTION_PATTERN = /^(?:url|image-set|-webkit-image-set)\s*\(/i;
+let launcherPreservedState = { activeTab: "package", pastedText: "" };
+let launcherWindowDragGuardsBound = false;
+let activeImportToken = 0;
+const PRESENT_SERVER_PRESENTATION_ROUTE = "/__agentic__/presentation.json";
+const PRESENT_SERVER_CANONICAL_ROUTE =
+  "/__agentic__/canonical-presentation.json";
+let canonicalPresentationData = null;
+let importedAssetContext = null;
+let servedAssetUrlByPath = new Map();
+let servedAssetBlobCache = new Map();
+let latestUnresolvedAssets = [];
 window.__presentationValidation = null;
 window.__presentationAudit = null;
 window.__presentationAgentReport = null;
+window.__presentationOverview = null;
+window.__presentationEditor = null;
+window.__presentationSource = buildPresentationSourceSnapshot();
 window.__presentationExport = {
   dimensions: null,
   format: exportMode,
@@ -86,12 +120,56 @@ async function loadAndRenderPresentation(
     );
     document.body.classList.toggle("export-mode", isExportMode);
     document.body.dataset.exportFormat = exportMode || "";
+    if (isVideoFragmentsEnabled) {
+      document.body.dataset.videoFragments = "true";
+    } else {
+      delete document.body.dataset.videoFragments;
+    }
     const loading = document.getElementById("loading");
+    loading.classList.remove("launcher-active");
     loading.style.display = "flex";
     loading.innerHTML = "<div>Loading presentation...</div>";
 
-    const resolvedPresentationData =
-      presentationData || (await loadPresentationFromUrl(presentationPath));
+    let resolvedPresentationData;
+    if (presentationData) {
+      resolvedPresentationData = presentationData;
+      if (Object.prototype.hasOwnProperty.call(options, "canonicalPresentationData")) {
+        canonicalPresentationData = options.canonicalPresentationData
+          ? structuredClone(options.canonicalPresentationData)
+          : null;
+      } else if (!canonicalPresentationData) {
+        canonicalPresentationData = structuredClone(presentationData);
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "importedAssetContext")) {
+        importedAssetContext = options.importedAssetContext || null;
+      }
+    } else {
+      const rawPresentationData = await loadPresentationFromUrl(presentationPath);
+      servedAssetUrlByPath = new Map();
+      servedAssetBlobCache = new Map();
+      importedAssetContext = null;
+      latestUnresolvedAssets = [];
+
+      const canonicalPayload =
+        await loadCanonicalPresentationIfServed(presentationPath);
+      if (canonicalPayload?.presentationData) {
+        canonicalPresentationData = structuredClone(
+          canonicalPayload.presentationData,
+        );
+        servedAssetUrlByPath = new Map(
+          Object.entries(canonicalPayload.assetUrlByPath || {}),
+        );
+      } else {
+        canonicalPresentationData = structuredClone(rawPresentationData);
+      }
+
+      resolvedPresentationData = rewriteRemotePresentationAssetPaths(
+        rawPresentationData,
+        presentationPath,
+      );
+    }
+
+    publishPresentationSource();
     const validationResult = validatePresentation(resolvedPresentationData);
     publishPresentationValidation(validationResult);
     presentationWarningsBySlide = indexWarningsBySlide(
@@ -109,11 +187,15 @@ async function loadAndRenderPresentation(
       return;
     }
 
-    const styleEl = document.createElement("style");
+    let styleEl = document.getElementById("apb-theme-style");
+    if (!styleEl) {
+      styleEl = document.createElement("style");
+      styleEl.id = "apb-theme-style";
+      document.head.appendChild(styleEl);
+    }
     styleEl.textContent = built.themeCSS;
-    document.head.appendChild(styleEl);
 
-    const slidesContainer = document.querySelector(".reveal .slides");
+    const slidesContainer = getPrimarySlidesContainer();
     slidesContainer.innerHTML = built.slidesHTML;
 
     await hydrateRenderedImages(slidesContainer);
@@ -134,23 +216,26 @@ async function loadAndRenderPresentation(
           ? false
           : controls.progress,
       center: false,
-      transition: "slide",
+      transition: isVideoExport ? "none" : "slide",
+      backgroundTransition: isVideoExport ? "none" : "fade",
       slideNumber:
         presentationRole === "audience" || isExportMode
           ? false
           : controls.slideNumbers
             ? "c/t"
             : false,
-      showNotes: isExportMode ? false : controls.showNotes,
+      showNotes: false,
       width: built.dimensions.width,
       height: built.dimensions.height,
       margin: 0.04,
-      minScale: 0.3,
-      maxScale: 1.5,
-      overview: !isExportMode,
-      fragments: !isExportMode,
+      minScale: isVideoExport ? 0.01 : 0.3,
+      maxScale: isVideoExport ? 100 : 1.5,
+      overview: false,
+      fragments: isVideoExport ? isVideoFragmentsEnabled : !isExportMode,
       pdfSeparateFragments: false,
     });
+    // Override URL query parameters (e.g. ?showNotes=true) that Reveal merges after initOptions.
+    Reveal.configure({ showNotes: false });
     revealInstance = Reveal;
     window.Reveal = Reveal;
 
@@ -159,12 +244,26 @@ async function loadAndRenderPresentation(
     await highlightCodeIfNeeded(slidesContainer);
 
     if (isExportMode) {
+      destroySlideOverview();
+      destroyCompanionEditor();
       await prepareExportRendering(Reveal, slidesContainer, built);
     } else {
       createShortcutsHelp();
 
       const auditControls = createLayoutAuditControls();
+      activeAuditControls = auditControls;
       createSettingsControls(auditControls);
+
+      if (presentationRole !== "audience" && presentationRole !== "presenter") {
+        mountSlideOverview(Reveal, slidesContainer, built, resolvedPresentationData);
+        setupCompanionEditor(Reveal);
+      } else {
+        destroySlideOverview();
+        destroyCompanionEditor();
+      }
+
+      bindGlobalEscapeAndOverviewShortcuts();
+
       applyPresentationMode(presentationModeEnabled, auditControls, {
         persist: false,
       });
@@ -174,11 +273,17 @@ async function loadAndRenderPresentation(
       const scheduleLayoutAudit = createLayoutAuditScheduler(
         Reveal,
         auditControls,
+        slidesContainer,
       );
+      activeScheduleLayoutAudit = scheduleLayoutAudit;
 
-      bindLayoutAuditEvents(Reveal, scheduleLayoutAudit);
+      bindLayoutAuditEvents(Reveal, scheduleLayoutAudit, slidesContainer);
       setupPresentationSync(Reveal);
       scheduleLayoutAudit();
+
+      if (presentationRole !== "audience" && presentationRole !== "presenter") {
+        renderUnresolvedAssetsBanner(latestUnresolvedAssets);
+      }
     }
 
     console.log("Presentation loaded successfully:", built.metadata.title);
@@ -212,27 +317,351 @@ async function loadPresentationFromUrl(path) {
   return response.json();
 }
 
+function isServedLocalPresentationPath(deckPath) {
+  if (typeof deckPath !== "string" || deckPath.trim().length === 0) {
+    return false;
+  }
+
+  try {
+    const resolvedUrl = new URL(deckPath, window.location.href);
+    return resolvedUrl.pathname === PRESENT_SERVER_PRESENTATION_ROUTE;
+  } catch {
+    return deckPath === PRESENT_SERVER_PRESENTATION_ROUTE;
+  }
+}
+
+async function loadCanonicalPresentationIfServed(deckPath) {
+  if (!isServedLocalPresentationPath(deckPath)) {
+    return null;
+  }
+
+  try {
+    const canonicalUrl = new URL(
+      PRESENT_SERVER_CANONICAL_ROUTE,
+      new URL(deckPath, window.location.href),
+    );
+    const response = await fetch(canonicalUrl.href);
+    if (!response.ok) {
+      return null;
+    }
+
+    const payload = await response.json();
+    if (!payload || typeof payload !== "object" || !payload.presentationData) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function rewriteServedPresentationAssetPaths(presentationData, assetUrlMap) {
+  const clonedPresentation = structuredClone(presentationData);
+  const mapAsset = (value) => {
+    if (typeof value !== "string" || value.length === 0) {
+      return value;
+    }
+    return assetUrlMap.get(value) ?? value;
+  };
+
+  const brandingLogo =
+    clonedPresentation.presentation?.metadata?.branding?.logo;
+  if (brandingLogo?.src) {
+    brandingLogo.src = mapAsset(brandingLogo.src);
+  }
+
+  for (const slide of clonedPresentation.presentation?.slides || []) {
+    if (slide.background) {
+      slide.background = mapAsset(slide.background);
+    }
+
+    for (const element of slide.elements || []) {
+      if (element.type === "image" && element.src) {
+        element.src = mapAsset(element.src);
+      }
+    }
+  }
+
+  return clonedPresentation;
+}
+
+function collectCanonicalAssetPaths(deck) {
+  const paths = new Set();
+  const brandingLogo = deck?.presentation?.metadata?.branding?.logo;
+  if (typeof brandingLogo?.src === "string" && brandingLogo.src.length > 0) {
+    paths.add(brandingLogo.src);
+  }
+
+  for (const slide of deck?.presentation?.slides || []) {
+    if (typeof slide?.background === "string" && slide.background.length > 0) {
+      paths.add(slide.background);
+    }
+
+    for (const element of slide?.elements || []) {
+      if (
+        element?.type === "image" &&
+        typeof element.src === "string" &&
+        element.src.length > 0
+      ) {
+        paths.add(element.src);
+      }
+    }
+  }
+
+  return Array.from(paths);
+}
+
+async function resolveServedArchiveFiles(deck) {
+  const filesByPath = new Map();
+  if (servedAssetUrlByPath.size === 0 || !deck) {
+    return filesByPath;
+  }
+
+  const rawPaths = collectCanonicalAssetPaths(deck);
+  const urlToRawPaths = new Map();
+
+  for (const rawPath of rawPaths) {
+    const servedUrl = servedAssetUrlByPath.get(rawPath);
+    if (!servedUrl) {
+      continue;
+    }
+    const existing = urlToRawPaths.get(servedUrl);
+    if (existing) {
+      existing.push(rawPath);
+    } else {
+      urlToRawPaths.set(servedUrl, [rawPath]);
+    }
+  }
+
+  await Promise.all(
+    Array.from(urlToRawPaths.entries()).map(async ([servedUrl, paths]) => {
+      let blob = servedAssetBlobCache.get(servedUrl);
+      if (!blob) {
+        try {
+          const response = await fetch(servedUrl);
+          if (!response.ok) {
+            return;
+          }
+          blob = await response.blob();
+          servedAssetBlobCache.set(servedUrl, blob);
+        } catch {
+          return;
+        }
+      }
+      for (const rawPath of paths) {
+        filesByPath.set(rawPath, blob);
+      }
+    }),
+  );
+
+  return filesByPath;
+}
+
+function rewriteRemotePresentationAssetPaths(presentationData, deckPath) {
+  const clonedPresentation = structuredClone(presentationData);
+  const deckUrl = new URL(deckPath, window.location.href);
+  const appBaseUrl = new URL("./", document.baseURI);
+  const isSubpathHosted = appBaseUrl.pathname !== "/";
+  const examplesBaseUrl = new URL("./examples/", document.baseURI);
+
+  const brandingLogo =
+    clonedPresentation.presentation?.metadata?.branding?.logo;
+  if (brandingLogo?.src) {
+    brandingLogo.src = resolveRemoteAssetReference(
+      brandingLogo.src,
+      deckUrl,
+      isSubpathHosted,
+      examplesBaseUrl,
+    );
+  }
+
+  for (const slide of clonedPresentation.presentation?.slides || []) {
+    if (slide.background) {
+      slide.background = resolveRemoteAssetReference(
+        slide.background,
+        deckUrl,
+        isSubpathHosted,
+        examplesBaseUrl,
+        { isBackground: true },
+      );
+    }
+
+    for (const element of slide.elements || []) {
+      if (element.type === "image" && element.src) {
+        element.src = resolveRemoteAssetReference(
+          element.src,
+          deckUrl,
+          isSubpathHosted,
+          examplesBaseUrl,
+        );
+      }
+    }
+  }
+
+  return clonedPresentation;
+}
+
+function resolveRemoteAssetReference(
+  assetPath,
+  deckUrl,
+  isSubpathHosted,
+  examplesBaseUrl,
+  { isBackground = false } = {},
+) {
+  if (typeof assetPath !== "string" || assetPath.trim().length === 0) {
+    return assetPath;
+  }
+
+  const trimmed = assetPath.trim();
+  if (trimmed.startsWith("/__agentic__/asset/")) {
+    return assetPath;
+  }
+
+  if (isBackground && CSS_IMAGE_FUNCTION_PATTERN.test(trimmed)) {
+    return assetPath;
+  }
+
+  if (!isLocalAssetReference(trimmed, { isBackground })) {
+    return assetPath;
+  }
+
+  if (trimmed.startsWith("/examples/")) {
+    if (!isSubpathHosted) {
+      return assetPath;
+    }
+
+    return new URL(trimmed.slice("/examples/".length), examplesBaseUrl).href;
+  }
+
+  if (trimmed.startsWith("/")) {
+    return assetPath;
+  }
+
+  try {
+    return new URL(trimmed, deckUrl).href;
+  } catch {
+    return assetPath;
+  }
+}
+
+function buildPresentationSourceSnapshot() {
+  return Object.freeze({
+    kind: presentationSourceKind,
+    path: presentationPath || null,
+    hasLocalAssets: Boolean(importedAssetContext),
+  });
+}
+
+function publishPresentationSource() {
+  window.__presentationSource = buildPresentationSourceSnapshot();
+}
+
+function renderExampleGalleryCards() {
+  return EXAMPLE_DECK_GALLERY.map(
+    (entry) => `
+      <a href="?presentation=${escapeHtml(entry.path)}" class="deck-gallery-card" data-example-id="${escapeHtml(entry.id)}">
+        <span class="deck-gallery-card-title">${escapeHtml(entry.title)}</span>
+        <span class="deck-gallery-card-description">${escapeHtml(entry.description)}</span>
+        <span class="deck-gallery-card-tags">
+          ${entry.tags.map((tag) => `<span class="deck-gallery-tag">${escapeHtml(tag)}</span>`).join("")}
+        </span>
+      </a>
+    `,
+  ).join("");
+}
+
+function nextImportToken() {
+  activeImportToken += 1;
+  return activeImportToken;
+}
+
+function isActiveImport(token) {
+  return token === activeImportToken;
+}
+
+function bindLauncherWindowDragGuards() {
+  if (launcherWindowDragGuardsBound) {
+    return;
+  }
+
+  launcherWindowDragGuardsBound = true;
+  const preventLauncherNavigation = (event) => {
+    if (presentationSourceKind === "launcher") {
+      event.preventDefault();
+    }
+  };
+
+  window.addEventListener("dragover", preventLauncherNavigation);
+  window.addEventListener("drop", preventLauncherNavigation);
+}
+
 function renderLocalDeckLauncher(errorMessage = "") {
+  activeImportToken += 1;
+  revokeLocalDeckObjectUrls();
   presentationSourceKind = "launcher";
+  presentationPath = null;
+  canonicalPresentationData = null;
+  importedAssetContext = null;
+  servedAssetUrlByPath = new Map();
+  servedAssetBlobCache = new Map();
+  latestUnresolvedAssets = [];
+  publishPresentationSource();
+  renderUnresolvedAssetsBanner([]);
+  bindLauncherWindowDragGuards();
+  destroySlideOverview();
+  destroyCompanionEditor();
   document.title = "Open Local Presentation";
   document.body.classList.remove("audience-screen");
-  document.querySelector(".reveal .slides").innerHTML = "";
-  document.getElementById("loading").style.display = "flex";
+  const slidesContainer = getPrimarySlidesContainer();
+  if (slidesContainer) {
+    slidesContainer.innerHTML = "";
+  }
+  const loading = document.getElementById("loading");
+  loading.classList.add("launcher-active");
+  loading.style.display = "flex";
   const { activeTab, pastedText } = launcherPreservedState;
   const tabActive = (key) => (activeTab === key ? " active" : "");
   const ariaSelected = (key) => (activeTab === key ? "true" : "false");
+  const tabIndex = (key) => (activeTab === key ? "0" : "-1");
   const panelHidden = (key) => (activeTab === key ? "" : " hidden");
-  document.getElementById("loading").innerHTML = `
+  const quickGalleryHidden = activeTab === "examples" ? " hidden" : "";
+  const galleryCardsHtml = renderExampleGalleryCards();
+
+  loading.innerHTML = `
     <div class="deck-launcher">
       <div class="deck-launcher-card">
         <p class="deck-launcher-kicker">Presentation Viewer</p>
-        <h1>Open or paste a presentation</h1>
+        <h1>Open a presentation</h1>
+        <div
+          id="deck-drop-zone"
+          class="deck-drop-zone"
+          role="button"
+          aria-label="Drop a presentation package, JSON file, or folder"
+          tabindex="0"
+        >
+          <p class="deck-drop-zone-title">Drop a <code>.apb</code> / <code>.zip</code> package, <code>.json</code> deck, or folder here</p>
+          <p class="deck-drop-zone-subtitle">Or click here to browse for a package or JSON file</p>
+        </div>
         <div class="deck-launcher-tabs" role="tablist" aria-label="Presentation source">
-          <button type="button" class="deck-launcher-tab${tabActive("folder")}" data-tab="folder" role="tab" id="tab-folder" aria-controls="panel-folder" aria-selected="${ariaSelected("folder")}">Folder</button>
-          <button type="button" class="deck-launcher-tab${tabActive("file")}" data-tab="file" role="tab" id="tab-file" aria-controls="panel-file" aria-selected="${ariaSelected("file")}">JSON File</button>
-          <button type="button" class="deck-launcher-tab${tabActive("paste")}" data-tab="paste" role="tab" id="tab-paste" aria-controls="panel-paste" aria-selected="${ariaSelected("paste")}">Paste JSON</button>
+          <button type="button" class="deck-launcher-tab${tabActive("package")}" data-tab="package" role="tab" id="tab-package" aria-controls="panel-package" aria-selected="${ariaSelected("package")}" tabindex="${tabIndex("package")}">Package / File</button>
+          <button type="button" class="deck-launcher-tab${tabActive("folder")}" data-tab="folder" role="tab" id="tab-folder" aria-controls="panel-folder" aria-selected="${ariaSelected("folder")}" tabindex="${tabIndex("folder")}">Folder</button>
+          <button type="button" class="deck-launcher-tab${tabActive("paste")}" data-tab="paste" role="tab" id="tab-paste" aria-controls="panel-paste" aria-selected="${ariaSelected("paste")}" tabindex="${tabIndex("paste")}">Paste JSON</button>
+          <button type="button" class="deck-launcher-tab${tabActive("examples")}" data-tab="examples" role="tab" id="tab-examples" aria-controls="panel-examples" aria-selected="${ariaSelected("examples")}" tabindex="${tabIndex("examples")}">Examples</button>
         </div>
         ${errorMessage ? `<p class="deck-launcher-error" role="alert">${escapeHtml(errorMessage)}</p>` : ""}
+        <div class="deck-launcher-panel${tabActive("package")}" data-panel="package" role="tabpanel" id="panel-package" aria-labelledby="tab-package" tabindex="0"${panelHidden("package")}>
+          <p class="deck-launcher-copy">
+            Open a bundled <code>.apb</code> or <code>.zip</code> deck package (with all local assets embedded), or a single <code>.json</code> presentation file.
+          </p>
+          <div class="deck-launcher-actions">
+            <button type="button" id="upload-package-btn">Open Package or JSON</button>
+          </div>
+          <p class="deck-launcher-hint">
+            Bundle a deck and its images locally with <code>apb pack deck.json</code>. Packages up to ${Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024))} MB decompressed are supported.
+          </p>
+          <input id="deck-package-input" type="file" accept=".apb,.zip,.json,application/zip,application/json" hidden>
+        </div>
         <div class="deck-launcher-panel${tabActive("folder")}" data-panel="folder" role="tabpanel" id="panel-folder" aria-labelledby="tab-folder" tabindex="0"${panelHidden("folder")}>
           <p class="deck-launcher-copy">
             Choose the folder that contains your JSON deck and any relative assets. The browser will import the deck,
@@ -240,22 +669,11 @@ function renderLocalDeckLauncher(errorMessage = "") {
           </p>
           <div class="deck-launcher-actions">
             <button type="button" id="open-local-deck-btn">Choose Deck Folder</button>
-            <a href="?presentation=./examples/hello-world.json" class="deck-launcher-link">Open hello-world example</a>
           </div>
           <p class="deck-launcher-hint">
             Relative <code>image.src</code> and <code>slide.background</code> paths are resolved against the selected JSON file inside that folder.
           </p>
           <input id="local-deck-folder-input" type="file" webkitdirectory directory multiple hidden>
-          <div id="local-deck-selection"></div>
-        </div>
-        <div class="deck-launcher-panel${tabActive("file")}" data-panel="file" role="tabpanel" id="panel-file" aria-labelledby="tab-file" tabindex="0"${panelHidden("file")}>
-          <p class="deck-launcher-copy">
-            Upload a single <code>.json</code> presentation file. Images with relative paths will not load; use absolute URLs in your JSON for hosted viewing.
-          </p>
-          <div class="deck-launcher-actions">
-            <button type="button" id="upload-json-btn">Upload JSON File</button>
-          </div>
-          <input id="json-file-input" type="file" accept=".json,application/json" hidden>
         </div>
         <div class="deck-launcher-panel${tabActive("paste")}" data-panel="paste" role="tabpanel" id="panel-paste" aria-labelledby="tab-paste" tabindex="0"${panelHidden("paste")}>
           <p class="deck-launcher-copy">
@@ -266,16 +684,35 @@ function renderLocalDeckLauncher(errorMessage = "") {
             <button type="button" id="render-pasted-json-btn">Present</button>
           </div>
         </div>
+        <div class="deck-launcher-panel${tabActive("examples")}" data-panel="examples" role="tabpanel" id="panel-examples" aria-labelledby="tab-examples" tabindex="0"${panelHidden("examples")}>
+          <p class="deck-launcher-copy">
+            Launch any curated example deck bundled with this viewer.
+          </p>
+          <div class="deck-gallery-grid">
+            ${galleryCardsHtml}
+          </div>
+        </div>
+        <div id="local-deck-selection"></div>
+        <section id="deck-gallery-quick" class="deck-gallery-quick" aria-labelledby="deck-gallery-quick-title"${quickGalleryHidden}>
+          <div class="deck-gallery-quick-header">
+            <h2 id="deck-gallery-quick-title">Example Decks</h2>
+          </div>
+          <div class="deck-gallery-grid deck-gallery-grid-compact">
+            ${galleryCardsHtml}
+          </div>
+        </section>
       </div>
     </div>
   `;
 
+  const quickGallery = document.getElementById("deck-gallery-quick");
   const tabs = Array.from(document.querySelectorAll(".deck-launcher-tab"));
   const panels = Array.from(document.querySelectorAll(".deck-launcher-panel"));
   const activateTab = (tab) => {
     tabs.forEach((t) => {
       t.classList.remove("active");
       t.setAttribute("aria-selected", "false");
+      t.setAttribute("tabindex", "-1");
     });
     panels.forEach((p) => {
       p.classList.remove("active");
@@ -283,20 +720,95 @@ function renderLocalDeckLauncher(errorMessage = "") {
     });
     tab.classList.add("active");
     tab.setAttribute("aria-selected", "true");
+    tab.setAttribute("tabindex", "0");
     tab.focus();
-    const panel = document.querySelector(`.deck-launcher-panel[data-panel="${tab.dataset.tab}"]`);
+    const panel = document.querySelector(
+      `.deck-launcher-panel[data-panel="${tab.dataset.tab}"]`,
+    );
     panel?.classList.add("active");
     panel?.removeAttribute("hidden");
     launcherPreservedState.activeTab = tab.dataset.tab;
+    if (quickGallery) {
+      if (tab.dataset.tab === "examples") {
+        quickGallery.setAttribute("hidden", "");
+      } else {
+        quickGallery.removeAttribute("hidden");
+      }
+    }
   };
   tabs.forEach((tab, idx) => {
     tab.addEventListener("click", () => activateTab(tab));
     tab.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight") activateTab(tabs[(idx + 1) % tabs.length]);
-      else if (e.key === "ArrowLeft") activateTab(tabs[(idx - 1 + tabs.length) % tabs.length]);
-      else if (e.key === "Home") activateTab(tabs[0]);
-      else if (e.key === "End") activateTab(tabs[tabs.length - 1]);
+      if (e.key === "ArrowRight") {
+        e.preventDefault();
+        activateTab(tabs[(idx + 1) % tabs.length]);
+      } else if (e.key === "ArrowLeft") {
+        e.preventDefault();
+        activateTab(tabs[(idx - 1 + tabs.length) % tabs.length]);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        activateTab(tabs[0]);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        activateTab(tabs[tabs.length - 1]);
+      }
     });
+  });
+
+  const dropZone = document.getElementById("deck-drop-zone");
+  const packageInput = document.getElementById("deck-package-input");
+  let dragDepth = 0;
+
+  dropZone?.addEventListener("click", () => {
+    packageInput?.click();
+  });
+
+  dropZone?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      packageInput?.click();
+    }
+  });
+
+  dropZone?.addEventListener("dragenter", (event) => {
+    event.preventDefault();
+    dragDepth += 1;
+    dropZone.classList.add("is-dragover");
+  });
+
+  dropZone?.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "copy";
+    }
+    dropZone.classList.add("is-dragover");
+  });
+
+  dropZone?.addEventListener("dragleave", (event) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      dropZone.classList.remove("is-dragover");
+    }
+  });
+
+  dropZone?.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    dropZone.classList.remove("is-dragover");
+
+    // Capture DataTransfer entries synchronously before any await.
+    const items = Array.from(event.dataTransfer?.items || []);
+    const entries = items
+      .map((item) =>
+        typeof item.webkitGetAsEntry === "function"
+          ? item.webkitGetAsEntry()
+          : null,
+      )
+      .filter(Boolean);
+    const fallbackFiles = Array.from(event.dataTransfer?.files || []);
+
+    void handleDroppedDataTransfer(entries, fallbackFiles);
   });
 
   const pasteTextarea = document.getElementById("json-paste-input");
@@ -307,18 +819,25 @@ function renderLocalDeckLauncher(errorMessage = "") {
   document
     .getElementById("open-local-deck-btn")
     ?.addEventListener("click", async () => {
+      const importToken = nextImportToken();
       try {
         if (typeof window.showDirectoryPicker === "function") {
           const directoryHandle = await window.showDirectoryPicker();
+          if (!isActiveImport(importToken)) {
+            return;
+          }
           const files = await collectLocalDeckFiles(
             directoryHandle,
             directoryHandle.name,
           );
-          await handleLocalDeckFiles(files);
+          if (!isActiveImport(importToken)) {
+            return;
+          }
+          await handleLocalDeckFiles(files, importToken);
           return;
         }
       } catch (error) {
-        if (error?.name !== "AbortError") {
+        if (isActiveImport(importToken) && error?.name !== "AbortError") {
           renderLocalDeckLauncher(error.message);
         }
         return;
@@ -331,47 +850,29 @@ function renderLocalDeckLauncher(errorMessage = "") {
     .getElementById("local-deck-folder-input")
     ?.addEventListener("change", async (event) => {
       const files = Array.from(event.target.files || []);
+      event.target.value = "";
       if (files.length === 0) {
         return;
       }
 
-      await handleLocalDeckFiles(files);
+      await handleLocalDeckFiles(files, nextImportToken());
     });
 
   document
-    .getElementById("upload-json-btn")
+    .getElementById("upload-package-btn")
     ?.addEventListener("click", () => {
-      document.getElementById("json-file-input")?.click();
+      packageInput?.click();
     });
 
-  document
-    .getElementById("json-file-input")
-    ?.addEventListener("change", async (event) => {
-      const file = event.target.files?.[0];
-      event.target.value = "";
-      if (!file) return;
+  packageInput?.addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
 
-      if (file.size > MAX_UPLOAD_BYTES) {
-        renderLocalDeckLauncher(
-          `File too large: ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_UPLOAD_BYTES / 1024 / 1024} MB).`,
-        );
-        return;
-      }
-      if (!/\.json$/i.test(file.name) && file.type && !/json/i.test(file.type)) {
-        renderLocalDeckLauncher(`Expected a .json file; got "${file.name}".`);
-        return;
-      }
-
-      let text;
-      try {
-        text = await file.text();
-      } catch (error) {
-        console.error("File read failed:", error);
-        renderLocalDeckLauncher(`Could not read ${file.name}: ${error.message}`);
-        return;
-      }
-      await presentFromJsonText(text, `upload:${file.name}`, `Invalid JSON in ${file.name}`);
-    });
+    await handleSingleUploadedFile(file, nextImportToken());
+  });
 
   document
     .getElementById("render-pasted-json-btn")
@@ -385,7 +886,279 @@ function renderLocalDeckLauncher(errorMessage = "") {
     });
 }
 
+function isArchiveFile(file) {
+  if (!file) {
+    return false;
+  }
+
+  if (/\.(apb|zip)$/i.test(file.name || "")) {
+    return true;
+  }
+
+  return (
+    file.type === "application/zip" ||
+    file.type === "application/x-zip-compressed"
+  );
+}
+
+function isJsonFile(file) {
+  if (!file) {
+    return false;
+  }
+
+  if (/\.json$/i.test(file.name || "")) {
+    return true;
+  }
+
+  return Boolean(file.type && /json/i.test(file.type));
+}
+
+async function handleSingleUploadedFile(file, importToken = nextImportToken()) {
+  if (isArchiveFile(file)) {
+    await handleArchiveFile(file, importToken);
+    return;
+  }
+
+  if (isJsonFile(file)) {
+    await handleJsonFile(file, importToken);
+    return;
+  }
+
+  if (isActiveImport(importToken)) {
+    renderLocalDeckLauncher(
+      `Expected a .apb, .zip, or .json file; got "${file.name}".`,
+    );
+  }
+}
+
+async function handleArchiveFile(file, importToken) {
+  if (file.size > MAX_ARCHIVE_BYTES) {
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(
+        `Archive too large: ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_ARCHIVE_BYTES / 1024 / 1024} MB).`,
+      );
+    }
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = await parseDeckArchive(file, { maxBytes: MAX_ARCHIVE_BYTES });
+  } catch (error) {
+    console.error("Archive parse failed:", error);
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(
+        `Could not open archive ${file.name}: ${error.message}`,
+      );
+    }
+    return;
+  }
+
+  if (!isActiveImport(importToken)) {
+    return;
+  }
+
+  if (parsed.manifest?.entry && parsed.entryJsonPath) {
+    await loadImportedPresentation(
+      parsed.filesByPath,
+      parsed.entryJsonPath,
+      importToken,
+    );
+    return;
+  }
+
+  if (parsed.jsonFiles.length === 0) {
+    renderLocalDeckLauncher(
+      `No JSON presentation files were found in ${file.name}.`,
+    );
+    return;
+  }
+
+  if (parsed.jsonFiles.includes("presentation.json")) {
+    await loadImportedPresentation(
+      parsed.filesByPath,
+      "presentation.json",
+      importToken,
+    );
+    return;
+  }
+
+  if (parsed.jsonFiles.length === 1) {
+    await loadImportedPresentation(
+      parsed.filesByPath,
+      parsed.jsonFiles[0],
+      importToken,
+    );
+    return;
+  }
+
+  renderLocalDeckSelection(
+    parsed.filesByPath,
+    parsed.jsonFiles,
+    `Choose a JSON deck from ${file.name}`,
+  );
+}
+
+async function handleJsonFile(file, importToken) {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(
+        `File too large: ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_UPLOAD_BYTES / 1024 / 1024} MB).`,
+      );
+    }
+    return;
+  }
+
+  let text;
+  try {
+    text = await file.text();
+  } catch (error) {
+    console.error("File read failed:", error);
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(`Could not read ${file.name}: ${error.message}`);
+    }
+    return;
+  }
+
+  if (!isActiveImport(importToken)) {
+    return;
+  }
+
+  await presentFromJsonText(
+    text,
+    `upload:${file.name}`,
+    `Invalid JSON in ${file.name}`,
+  );
+}
+
+async function handleDroppedDataTransfer(entries, fallbackFiles) {
+  const importToken = nextImportToken();
+  try {
+    if (entries.length > 0) {
+      const hasDirectory = entries.some((entry) => entry.isDirectory);
+      if (!hasDirectory && entries.length === 1 && entries[0].isFile) {
+        const file = await readEntryFile(entries[0]);
+        if (!isActiveImport(importToken)) {
+          return;
+        }
+        await handleSingleUploadedFile(file, importToken);
+        return;
+      }
+
+      const limits = { count: 0, bytes: 0 };
+      const collectedFiles = [];
+      for (const entry of entries) {
+        collectedFiles.push(
+          ...(await collectDroppedEntryFiles(entry, "", limits)),
+        );
+        if (!isActiveImport(importToken)) {
+          return;
+        }
+      }
+
+      if (collectedFiles.length === 0) {
+        renderLocalDeckLauncher("No files were found in the dropped item.");
+        return;
+      }
+
+      await handleLocalDeckFiles(collectedFiles, importToken);
+      return;
+    }
+
+    if (fallbackFiles.length === 0) {
+      return;
+    }
+
+    if (fallbackFiles.length === 1) {
+      await handleSingleUploadedFile(fallbackFiles[0], importToken);
+      return;
+    }
+
+    await handleLocalDeckFiles(fallbackFiles, importToken);
+  } catch (error) {
+    console.error("Drop import failed:", error);
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(`Could not import dropped item: ${error.message}`);
+    }
+  }
+}
+
+function readEntryFile(fileEntry) {
+  return new Promise((resolve, reject) => {
+    fileEntry.file(resolve, reject);
+  });
+}
+
+function readDirectoryEntriesBatch(directoryReader) {
+  return new Promise((resolve, reject) => {
+    directoryReader.readEntries(resolve, reject);
+  });
+}
+
+function recordLocalFileUsage(limits, file) {
+  limits.count += 1;
+  if (limits.count > MAX_LOCAL_FILES) {
+    throw new Error(
+      `Folder exceeds maximum file count (${MAX_LOCAL_FILES}).`,
+    );
+  }
+
+  limits.bytes += file?.size || 0;
+  if (limits.bytes > MAX_ARCHIVE_BYTES) {
+    throw new Error(
+      `Folder exceeds maximum size (${MAX_ARCHIVE_BYTES / (1024 * 1024)} MB).`,
+    );
+  }
+}
+
+function validateLocalDeckFileLimits(files) {
+  const limits = { count: 0, bytes: 0 };
+  for (const fileEntry of files) {
+    const file = fileEntry.file || fileEntry;
+    recordLocalFileUsage(limits, file);
+  }
+}
+
+async function collectDroppedEntryFiles(
+  entry,
+  pathPrefix = "",
+  limits = { count: 0, bytes: 0 },
+) {
+  const relativePath = pathPrefix ? `${pathPrefix}/${entry.name}` : entry.name;
+
+  if (entry.isFile) {
+    const file = await readEntryFile(entry);
+    recordLocalFileUsage(limits, file);
+    return [{ file, relativePath }];
+  }
+
+  if (entry.isDirectory) {
+    const reader = entry.createReader();
+    const childEntries = [];
+
+    while (true) {
+      const batch = await readDirectoryEntriesBatch(reader);
+      if (!batch || batch.length === 0) {
+        break;
+      }
+      childEntries.push(...batch);
+    }
+
+    const files = [];
+    for (const child of childEntries) {
+      files.push(
+        ...(await collectDroppedEntryFiles(child, relativePath, limits)),
+      );
+    }
+    return files;
+  }
+
+  return [];
+}
+
 async function presentFromJsonText(text, sourcePath, parseErrorPrefix) {
+  activeImportToken += 1;
+  revokeLocalDeckObjectUrls();
   let data;
   try {
     data = JSON.parse(text);
@@ -394,33 +1167,66 @@ async function presentFromJsonText(text, sourcePath, parseErrorPrefix) {
     renderLocalDeckLauncher(`${parseErrorPrefix}: ${error.message}`);
     return;
   }
-  if (!data || typeof data !== "object" || Array.isArray(data) || !data.presentation) {
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    !data.presentation
+  ) {
     renderLocalDeckLauncher(
       'JSON must be an object with a "presentation" field (with metadata and slides).',
     );
     return;
   }
+  canonicalPresentationData = structuredClone(data);
+  importedAssetContext = null;
+  servedAssetUrlByPath = new Map();
+  servedAssetBlobCache = new Map();
+  latestUnresolvedAssets = [];
   presentationPath = sourcePath;
   presentationSourceKind = "paste";
   await loadAndRenderPresentation(data, {
     presentationPath: sourcePath,
     sourceKind: "paste",
+    canonicalPresentationData,
+    importedAssetContext: null,
   });
 }
 
-async function handleLocalDeckFiles(files) {
+async function handleLocalDeckFiles(files, importToken = nextImportToken()) {
+  try {
+    validateLocalDeckFileLimits(files);
+  } catch (error) {
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(error.message);
+    }
+    return;
+  }
+
   const { filesByPath, jsonFiles } = createImportedDeckFileCatalog(files);
 
   if (jsonFiles.length === 0) {
-    renderLocalDeckLauncher("No JSON files were found in the selected folder.");
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher("No JSON files were found in the selected folder.");
+    }
     return;
   }
 
   if (jsonFiles.length === 1) {
-    await loadImportedPresentation(filesByPath, jsonFiles[0]);
+    await loadImportedPresentation(filesByPath, jsonFiles[0], importToken);
     return;
   }
 
+  if (isActiveImport(importToken)) {
+    renderLocalDeckSelection(
+      filesByPath,
+      jsonFiles,
+      "Choose a JSON deck from the selected folder",
+    );
+  }
+}
+
+function renderLocalDeckSelection(filesByPath, jsonFiles, labelText) {
   const selection = document.getElementById("local-deck-selection");
   if (!selection) {
     return;
@@ -428,7 +1234,7 @@ async function handleLocalDeckFiles(files) {
 
   selection.innerHTML = `
     <div class="deck-launcher-select">
-      <label for="local-deck-json-select">Choose a JSON deck from the selected folder</label>
+      <label for="local-deck-json-select">${escapeHtml(labelText)}</label>
       <select id="local-deck-json-select">
         ${jsonFiles.map((path) => `<option value="${escapeHtml(path)}">${escapeHtml(path)}</option>`).join("")}
       </select>
@@ -446,33 +1252,61 @@ async function handleLocalDeckFiles(files) {
         return;
       }
 
-      await loadImportedPresentation(filesByPath, selectedPath);
+      await loadImportedPresentation(
+        filesByPath,
+        selectedPath,
+        nextImportToken(),
+      );
     });
 }
 
-async function loadImportedPresentation(filesByPath, jsonRelativePath) {
+async function loadImportedPresentation(
+  filesByPath,
+  jsonRelativePath,
+  importToken = nextImportToken(),
+) {
   const jsonFile = filesByPath.get(jsonRelativePath);
   if (!jsonFile) {
-    renderLocalDeckLauncher(
-      `Could not find ${jsonRelativePath} in the selected folder.`,
-    );
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(
+        `Could not find ${jsonRelativePath} in the selected folder.`,
+      );
+    }
+    return;
+  }
+
+  if (jsonFile.size > MAX_UPLOAD_BYTES) {
+    if (isActiveImport(importToken)) {
+      renderLocalDeckLauncher(
+        `File too large: ${(jsonFile.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_UPLOAD_BYTES / 1024 / 1024} MB).`,
+      );
+    }
     return;
   }
 
   try {
-    revokeLocalDeckObjectUrls();
     const fileContent = await jsonFile.text();
+    if (!isActiveImport(importToken)) {
+      return;
+    }
+
+    revokeLocalDeckObjectUrls();
     const presentationData = JSON.parse(fileContent);
+    const canonicalCopy = structuredClone(presentationData);
     const rewrittenPresentation = rewriteImportedPresentationAssetPaths(
       presentationData,
       {
-        createObjectUrl: (file) => URL.createObjectURL(file),
+        createObjectUrl: getOrCreateCachedObjectUrl,
         filesByPath,
         jsonRelativePath,
       },
     );
 
-    localDeckObjectUrls = rewrittenPresentation.objectUrls;
+    canonicalPresentationData = canonicalCopy;
+    importedAssetContext = { filesByPath, jsonRelativePath };
+    servedAssetUrlByPath = new Map();
+    servedAssetBlobCache = new Map();
+    latestUnresolvedAssets = rewrittenPresentation.unresolvedAssets;
     presentationPath = `local:${jsonRelativePath}`;
     presentationSourceKind = "local";
 
@@ -486,14 +1320,60 @@ async function loadImportedPresentation(filesByPath, jsonRelativePath) {
     await loadAndRenderPresentation(rewrittenPresentation.presentationData, {
       presentationPath,
       sourceKind: "local",
+      canonicalPresentationData: canonicalCopy,
+      importedAssetContext,
     });
   } catch (error) {
+    if (!isActiveImport(importToken)) {
+      return;
+    }
+    canonicalPresentationData = null;
+    importedAssetContext = null;
+    servedAssetUrlByPath = new Map();
+    servedAssetBlobCache = new Map();
+    latestUnresolvedAssets = [];
     revokeLocalDeckObjectUrls();
     renderLocalDeckLauncher(error.message);
   }
 }
 
-async function collectLocalDeckFiles(directoryHandle, pathPrefix = "") {
+function renderUnresolvedAssetsBanner(unresolvedAssets) {
+  const existing = document.getElementById("unresolved-assets-banner");
+  existing?.remove();
+
+  if (!Array.isArray(unresolvedAssets) || unresolvedAssets.length === 0) {
+    return;
+  }
+
+  const previewLimit = 3;
+  const missingPaths = unresolvedAssets.map((item) => item.assetPath);
+  const shown = missingPaths.slice(0, previewLimit).join(", ");
+  const remaining = missingPaths.length - previewLimit;
+  const suffix = remaining > 0 ? ` and ${remaining} more` : "";
+  const label =
+    missingPaths.length === 1 ? "Missing local asset" : "Missing local assets";
+
+  const banner = document.createElement("div");
+  banner.id = "unresolved-assets-banner";
+  banner.className = "unresolved-assets-banner";
+  banner.setAttribute("role", "status");
+  banner.innerHTML = `
+    <span><strong>${label}:</strong> ${escapeHtml(shown)}${escapeHtml(suffix)}</span>
+    <button type="button" class="unresolved-assets-dismiss" aria-label="Dismiss missing assets warning">Dismiss</button>
+  `;
+  banner
+    .querySelector(".unresolved-assets-dismiss")
+    ?.addEventListener("click", () => {
+      banner.remove();
+    });
+  document.body.appendChild(banner);
+}
+
+async function collectLocalDeckFiles(
+  directoryHandle,
+  pathPrefix = "",
+  limits = { count: 0, bytes: 0 },
+) {
   const files = [];
 
   for await (const [entryName, entryHandle] of directoryHandle.entries()) {
@@ -501,28 +1381,416 @@ async function collectLocalDeckFiles(directoryHandle, pathPrefix = "") {
 
     if (entryHandle.kind === "file") {
       const file = await entryHandle.getFile();
+      recordLocalFileUsage(limits, file);
       files.push({ file, relativePath });
       continue;
     }
 
     if (entryHandle.kind === "directory") {
-      files.push(...(await collectLocalDeckFiles(entryHandle, relativePath)));
+      files.push(
+        ...(await collectLocalDeckFiles(entryHandle, relativePath, limits)),
+      );
     }
   }
 
   return files;
 }
 
+function getOrCreateCachedObjectUrl(file) {
+  const cached = localDeckObjectUrlCache.get(file);
+  if (cached) return cached;
+  const url = URL.createObjectURL(file);
+  localDeckObjectUrlCache.set(file, url);
+  localDeckObjectUrls.push(url);
+  return url;
+}
+
 function revokeLocalDeckObjectUrls() {
   localDeckObjectUrls.forEach((url) => URL.revokeObjectURL(url));
   localDeckObjectUrls = [];
+  localDeckObjectUrlCache.clear();
+}
+
+function destroySlideOverview() {
+  slideOverviewInstance?.destroy?.();
+  slideOverviewInstance = null;
+  window.__presentationOverview = null;
+}
+
+function mountSlideOverview(reveal, slidesContainer, built, presentationData) {
+  destroySlideOverview();
+  slideOverviewInstance = createSlideOverview({
+    reveal,
+    slidesContainer,
+    dimensions: built.dimensions,
+    slidesData: presentationData?.presentation?.slides || [],
+  });
+  window.__presentationOverview = {
+    open: () => slideOverviewInstance.open(),
+    close: () => slideOverviewInstance.close(),
+    toggle: () => slideOverviewInstance.toggle(),
+    isOpen: () => slideOverviewInstance.isOpen(),
+  };
+}
+
+function destroyCompanionEditor() {
+  hotReloadToken += 1;
+  companionEditorInstance?.destroy?.();
+  companionEditorInstance = null;
+  window.__presentationEditor = null;
+}
+
+function setupCompanionEditor(reveal) {
+  destroyCompanionEditor();
+  if (!canonicalPresentationData) return;
+
+  try {
+    const baseStore = createDeckEditorStore(canonicalPresentationData, {
+      assetContext: importedAssetContext,
+    });
+    const store =
+      !importedAssetContext && servedAssetUrlByPath.size > 0
+        ? {
+            ...baseStore,
+            async exportArchiveBuffer(options = {}) {
+              if (options.filesByPath) {
+                return baseStore.exportArchiveBuffer(options);
+              }
+              const filesByPath = await resolveServedArchiveFiles(
+                baseStore.getState().canonicalDeck,
+              );
+              return baseStore.exportArchiveBuffer({
+                ...options,
+                filesByPath,
+              });
+            },
+          }
+        : baseStore;
+    companionEditorInstance = createCompanionEditor({
+      store,
+      reveal,
+      onApplyDeck: (nextDeck, options) =>
+        hotReloadPresentation(nextDeck, options),
+      onOpenChange: (open) => {
+        if (open && presentationModeEnabled) {
+          applyPresentationMode(false, activeAuditControls, { persist: false });
+        }
+        revealInstance?.layout?.();
+        activeScheduleLayoutAudit?.();
+      },
+      getCurrentSlideIndex: () => revealInstance?.getIndices?.()?.h ?? 0,
+      getAuditSummary: () => latestPresentationAudit,
+    });
+    window.__presentationEditor = {
+      open: () => companionEditorInstance.open(),
+      close: () => companionEditorInstance.close(),
+      toggle: () => companionEditorInstance.toggle(),
+      isOpen: () => companionEditorInstance.isOpen(),
+      getStore: () => companionEditorInstance.getStore(),
+    };
+  } catch (error) {
+    console.warn("Companion editor initialization skipped:", error);
+    destroyCompanionEditor();
+  }
+}
+
+async function hotReloadPresentation(nextCanonicalDeck, { targetSlideIndex = null } = {}) {
+  const token = ++hotReloadToken;
+  canonicalPresentationData = structuredClone(nextCanonicalDeck);
+
+  let resolved;
+  if (importedAssetContext) {
+    const rewritten = rewriteImportedPresentationAssetPaths(nextCanonicalDeck, {
+      createObjectUrl: getOrCreateCachedObjectUrl,
+      filesByPath: importedAssetContext.filesByPath,
+      jsonRelativePath: importedAssetContext.jsonRelativePath,
+    });
+    resolved = rewritten.presentationData;
+    latestUnresolvedAssets = rewritten.unresolvedAssets;
+    renderUnresolvedAssetsBanner(latestUnresolvedAssets);
+  } else if (servedAssetUrlByPath.size > 0) {
+    const servedRewritten = rewriteServedPresentationAssetPaths(
+      nextCanonicalDeck,
+      servedAssetUrlByPath,
+    );
+    resolved =
+      presentationSourceKind === "remote" && presentationPath
+        ? rewriteRemotePresentationAssetPaths(servedRewritten, presentationPath)
+        : servedRewritten;
+  } else if (presentationSourceKind === "remote" && presentationPath) {
+    resolved = rewriteRemotePresentationAssetPaths(nextCanonicalDeck, presentationPath);
+  } else {
+    resolved = structuredClone(nextCanonicalDeck);
+  }
+
+  const validation = validatePresentation(canonicalPresentationData);
+  publishPresentationValidation(validation);
+  presentationWarningsBySlide = indexWarningsBySlide(validation.warnings);
+
+  const built = buildPresentation(resolved);
+  presenterSlides = buildPresenterSlides(resolved);
+  document.title = built.metadata.title || "Presentation";
+
+  const styleEl =
+    document.getElementById("apb-theme-style") ||
+    Object.assign(document.head.appendChild(document.createElement("style")), {
+      id: "apb-theme-style",
+    });
+  styleEl.textContent = built.themeCSS;
+
+  const slidesContainer = getPrimarySlidesContainer();
+  if (!slidesContainer || !revealInstance) return;
+  slidesContainer.innerHTML = built.slidesHTML;
+
+  const builtSlideCount = Math.max(1, resolved?.presentation?.slides?.length || 0);
+  const clampedH = Math.min(
+    Math.max(targetSlideIndex ?? revealInstance.getIndices?.()?.h ?? 0, 0),
+    builtSlideCount - 1,
+  );
+  const controls = built.metadata.controls || { slideNumbers: false, progress: true, showNotes: false };
+
+  revealInstance.configure({
+    width: built.dimensions.width,
+    height: built.dimensions.height,
+    progress: controls.progress,
+    slideNumber: controls.slideNumbers ? "c/t" : false,
+    showNotes: false,
+  });
+  revealInstance.sync();
+  revealInstance.slide(clampedH, 0, -1);
+  revealInstance.layout();
+  mountSlideOverview(revealInstance, slidesContainer, built, resolved);
+
+  const hydrationStages = [
+    ["image hydration", () => hydrateRenderedImages(slidesContainer)],
+    ["Mermaid rendering", () => initializeMermaidIfNeeded(slidesContainer)],
+    ["math rendering", () => renderMathContent(slidesContainer)],
+    ["code highlighting", () => highlightCodeIfNeeded(slidesContainer)],
+  ];
+  for (const [label, runStage] of hydrationStages) {
+    try {
+      await runStage();
+    } catch (error) {
+      console.warn(`Hot-reload ${label} warning:`, error);
+    }
+    if (token !== hotReloadToken) return;
+  }
+  activeScheduleLayoutAudit?.();
+}
+
+/**
+ * Return the primary Reveal.js slides container, excluding any overview thumbnail clones.
+ */
+function getPrimarySlidesContainer() {
+  return document.querySelector("body > .reveal .slides");
+}
+
+const NON_EDITABLE_INPUT_TYPES = new Set([
+  "button",
+  "checkbox",
+  "file",
+  "hidden",
+  "image",
+  "radio",
+  "range",
+  "reset",
+  "submit",
+]);
+
+/**
+ * Determine whether a keyboard event originated inside an editable field.
+ */
+function isEditableEventTarget(target) {
+  if (!target || typeof target !== "object") {
+    return false;
+  }
+
+  const element = target.nodeType === 1 ? target : target.parentElement || null;
+  if (!element) {
+    return false;
+  }
+
+  if (element.isContentEditable) {
+    return true;
+  }
+
+  const formControl = element.closest?.("input, textarea, select");
+  if (formControl) {
+    if (formControl.tagName?.toLowerCase() === "input") {
+      const type = (formControl.getAttribute("type") || "text").toLowerCase();
+      return !NON_EDITABLE_INPUT_TYPES.has(type);
+    }
+    return true;
+  }
+
+  const editableAncestor = element.closest?.("[contenteditable]");
+  if (editableAncestor) {
+    return editableAncestor.getAttribute("contenteditable") !== "false";
+  }
+
+  return false;
+}
+
+/**
+ * Bind a single capture-phase keyboard handler for Escape modal/pause/overview
+ * precedence and the `O` slide overview toggle.
+ */
+function bindGlobalEscapeAndOverviewShortcuts() {
+  if (escapeAndOverviewShortcutsBound) {
+    return;
+  }
+
+  escapeAndOverviewShortcutsBound = true;
+
+  document.addEventListener(
+    "keydown",
+    (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) {
+        return;
+      }
+
+      if (event.key === "Escape") {
+        // Dismiss open overlays even when focus is inside their controls (e.g. Settings inputs)
+        const auditOverlay = document.getElementById("layout-audit-overlay");
+        if (auditOverlay?.classList.contains("visible")) {
+          auditOverlay.classList.remove("visible");
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        const shortcutsOverlay = document.getElementById("shortcuts-overlay");
+        if (shortcutsOverlay?.classList.contains("visible")) {
+          shortcutsOverlay.classList.remove("visible");
+          document.getElementById("shortcuts-btn")?.classList.remove("active");
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        const settingsPanel = document.getElementById("settings-panel");
+        if (settingsPanel?.classList.contains("visible")) {
+          settingsPanel.classList.remove("visible");
+          document.getElementById("settings-btn")?.classList.remove("active");
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (slideOverviewInstance?.isOpen?.()) {
+          slideOverviewInstance.close();
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (revealInstance?.isPaused?.()) {
+          revealInstance.togglePause(false);
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (isEditableEventTarget(event.target)) {
+          if (document.getElementById("companion-editor-drawer")?.contains(event.target)) {
+            document.activeElement?.blur?.();
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          return;
+        }
+
+        if (companionEditorInstance?.isOpen?.()) {
+          companionEditorInstance.close();
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (
+          !isExportMode &&
+          presentationRole !== "audience" &&
+          presentationRole !== "presenter" &&
+          slideOverviewInstance
+        ) {
+          slideOverviewInstance.toggle();
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
+
+      if (
+        isEditableEventTarget(event.target) ||
+        document.getElementById("companion-editor-drawer")?.contains(event.target)
+      ) {
+        return;
+      }
+
+      const hasBlockingOverlay = () =>
+        Boolean(
+          revealInstance?.isPaused?.() ||
+            document
+              .getElementById("layout-audit-overlay")
+              ?.classList.contains("visible") ||
+            document
+              .getElementById("shortcuts-overlay")
+              ?.classList.contains("visible") ||
+            document
+              .getElementById("settings-panel")
+              ?.classList.contains("visible"),
+        );
+
+      if (event.key.toLowerCase() === "e") {
+        if (
+          isExportMode ||
+          presentationRole === "audience" ||
+          presentationRole === "presenter" ||
+          !companionEditorInstance ||
+          slideOverviewInstance?.isOpen?.() ||
+          hasBlockingOverlay()
+        ) {
+          return;
+        }
+
+        companionEditorInstance.toggle();
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
+      if (event.key.toLowerCase() === "o") {
+        if (
+          isExportMode ||
+          presentationRole === "audience" ||
+          presentationRole === "presenter" ||
+          !slideOverviewInstance
+        ) {
+          return;
+        }
+
+        if (!slideOverviewInstance.isOpen() && hasBlockingOverlay()) {
+          return;
+        }
+
+        slideOverviewInstance.toggle();
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    },
+    true,
+  );
 }
 
 /**
  * Normalize Mermaid SVG output so large diagrams scale predictably inside slides.
  */
-function normalizeMermaidDiagrams() {
-  document.querySelectorAll(".mermaid svg").forEach((svg) => {
+function normalizeMermaidDiagrams(root = getPrimarySlidesContainer()) {
+  if (!root) {
+    return;
+  }
+
+  root.querySelectorAll(".mermaid svg").forEach((svg) => {
     const width = Number.parseFloat(svg.getAttribute("width"));
     const height = Number.parseFloat(svg.getAttribute("height"));
 
@@ -615,10 +1883,10 @@ async function initializeMermaidIfNeeded(root) {
   });
 
   await mermaid.run({
-    querySelector: ".mermaid",
+    nodes: Array.from(root.querySelectorAll(".mermaid")),
   });
 
-  normalizeMermaidDiagrams();
+  normalizeMermaidDiagrams(root);
 }
 
 async function highlightCodeIfNeeded(root) {
@@ -840,6 +2108,8 @@ function markExportReady(reveal, built) {
 }
 
 function getInitialSlideElement(root) {
+  const present = root.querySelector("section.present");
+  if (present) return present;
   const hash = window.location.hash.replace(/^#\/?/, "");
   if (!hash) {
     return root.querySelector("section");
@@ -861,6 +2131,7 @@ function createShortcutsHelp() {
 
   const shortcuts = [
     { key: ",", description: "Open presentation settings" },
+    { key: "E", description: "Toggle companion editor" },
     { key: "P", description: "Toggle presentation mode" },
     {
       key: "S",
@@ -870,7 +2141,7 @@ function createShortcutsHelp() {
     },
     { key: "O", description: "Slide overview" },
     { key: "F", description: "Fullscreen" },
-    { key: "Esc", description: "Exit overview / pause" },
+    { key: "Esc", description: "Toggle slide overview / close overlay" },
     { key: "\u2190 \u2192", description: "Navigate slides" },
     { key: "Home", description: "First slide" },
     { key: "End", description: "Last slide" },
@@ -932,6 +2203,14 @@ function createShortcutsHelp() {
     "keydown",
     (event) => {
       if (
+        isEditableEventTarget(event.target) ||
+        event.target?.closest?.("#companion-editor-drawer") ||
+        document.body.dataset.overviewOpen === "true"
+      ) {
+        return;
+      }
+
+      if (
         event.key === "?" &&
         !event.ctrlKey &&
         !event.metaKey &&
@@ -940,11 +2219,6 @@ function createShortcutsHelp() {
         event.preventDefault();
         event.stopPropagation();
         toggle();
-      } else if (
-        event.key === "Escape" &&
-        overlay.classList.contains("visible")
-      ) {
-        hide();
       }
     },
     true,
@@ -997,9 +2271,14 @@ function createSettingsControls(auditControls) {
       </div>
       <div class="settings-section">
         <p class="settings-section-title">Presenter Tools</p>
+        <button type="button" data-settings-action="editor">Open Companion Editor (E)</button>
         <button type="button" data-settings-action="presenter">Open Presenter View</button>
         <button type="button" data-settings-action="audience">Open Audience Screen</button>
         <button type="button" data-settings-action="shortcuts">Keyboard Shortcuts</button>
+      </div>
+      <div class="settings-section">
+        <p class="settings-section-title">Deck</p>
+        <button type="button" id="open-another-deck-btn" data-settings-action="open-another-deck">Open Another Deck</button>
       </div>
     </div>
   `;
@@ -1037,6 +2316,13 @@ function createSettingsControls(auditControls) {
     });
 
   panel
+    .querySelector('[data-settings-action="editor"]')
+    ?.addEventListener("click", () => {
+      closeSettings();
+      companionEditorInstance?.open?.();
+    });
+
+  panel
     .querySelector('[data-settings-action="presenter"]')
     .addEventListener("click", () => {
       closeSettings();
@@ -1058,6 +2344,14 @@ function createSettingsControls(auditControls) {
       document.getElementById("shortcuts-btn")?.click();
     });
 
+  panel
+    .querySelector('[data-settings-action="open-another-deck"]')
+    .addEventListener("click", () => {
+      closeSettings();
+      revokeLocalDeckObjectUrls();
+      window.location.assign("./");
+    });
+
   document.addEventListener("click", (event) => {
     if (!panel.contains(event.target) && event.target !== button) {
       closeSettings();
@@ -1065,6 +2359,13 @@ function createSettingsControls(auditControls) {
   });
 
   document.addEventListener("keydown", (event) => {
+    if (
+      isEditableEventTarget(event.target) ||
+      document.body.dataset.overviewOpen === "true"
+    ) {
+      return;
+    }
+
     if (
       event.key.toLowerCase() === "p" &&
       !event.ctrlKey &&
@@ -1093,8 +2394,6 @@ function createSettingsControls(auditControls) {
       panel.classList.toggle("visible");
       button.classList.toggle("active", panel.classList.contains("visible"));
       syncSettingsControls();
-    } else if (event.key === "Escape" && panel.classList.contains("visible")) {
-      closeSettings();
     }
   });
 
@@ -1120,6 +2419,9 @@ function applyPresentationMode(enabled, auditControls, options = {}) {
 
   if (enabled && auditControls?.overlay) {
     auditControls.overlay.classList.remove("visible");
+  }
+  if (enabled && companionEditorInstance?.isOpen?.()) {
+    companionEditorInstance.close();
   }
 
   publishPresentationState();
@@ -1609,7 +2911,10 @@ function getNextPresenterState(currentState, nextAction, nextSlide) {
   return currentState;
 }
 
-function syncPresenterNextPreview(nextState = latestPresenterNextState, attempt = 0) {
+function syncPresenterNextPreview(
+  nextState = latestPresenterNextState,
+  attempt = 0,
+) {
   const iframe = document.querySelector("[data-presenter-next-preview]");
   const targetState = nextState || latestPresenterNextState;
   const previewReveal = iframe?.contentWindow?.Reveal;
@@ -1786,19 +3091,17 @@ function createLayoutAuditControls() {
     }
   });
 
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && overlay.classList.contains("visible")) {
-      overlay.classList.remove("visible");
-    }
-  });
-
   return { button, overlay, summary, list };
 }
 
 /**
  * Schedule layout audit work into a single animation frame.
  */
-function createLayoutAuditScheduler(revealInstance, controls) {
+function createLayoutAuditScheduler(
+  revealInstance,
+  controls,
+  slidesContainer = getPrimarySlidesContainer(),
+) {
   let frame = null;
 
   return function scheduleLayoutAudit() {
@@ -1808,10 +3111,13 @@ function createLayoutAuditScheduler(revealInstance, controls) {
 
     frame = requestAnimationFrame(() => {
       frame = null;
-      updateResponsiveMediaLayout();
+      if (document.body.dataset.overviewOpen === "true") {
+        return;
+      }
+      updateResponsiveMediaLayout(slidesContainer);
       revealInstance.layout();
-      updateResponsiveMediaLayout();
-      updateLayoutAudit(controls);
+      updateResponsiveMediaLayout(slidesContainer);
+      updateLayoutAudit(controls, slidesContainer);
     });
   };
 }
@@ -1819,14 +3125,19 @@ function createLayoutAuditScheduler(revealInstance, controls) {
 /**
  * Re-run layout checks when Reveal state or media changes.
  */
-function bindLayoutAuditEvents(revealInstance, scheduleLayoutAudit) {
+function bindLayoutAuditEvents(
+  revealInstance,
+  scheduleLayoutAudit,
+  slidesContainer = getPrimarySlidesContainer(),
+) {
   revealInstance.on("ready", scheduleLayoutAudit);
   revealInstance.on("slidechanged", scheduleLayoutAudit);
-  revealInstance.on("overviewshown", scheduleLayoutAudit);
-  revealInstance.on("overviewhidden", scheduleLayoutAudit);
   window.addEventListener("resize", scheduleLayoutAudit);
 
-  document.querySelectorAll("img").forEach((image) => {
+  const revealEl = document.querySelector("body > .reveal");
+  revealEl?.addEventListener("overviewhidden", scheduleLayoutAudit);
+
+  (slidesContainer || document).querySelectorAll("img").forEach((image) => {
     if (!image.complete) {
       image.addEventListener("load", scheduleLayoutAudit, { once: true });
       image.addEventListener("error", scheduleLayoutAudit, { once: true });
@@ -1841,9 +3152,16 @@ function bindLayoutAuditEvents(revealInstance, scheduleLayoutAudit) {
 /**
  * Inspect slides for overflow and dense text blocks.
  */
-function updateLayoutAudit(controls) {
-  const slides = Array.from(
-    document.querySelectorAll(".reveal .slides > section"),
+function updateLayoutAudit(
+  controls,
+  slidesContainer = getPrimarySlidesContainer(),
+) {
+  if (!slidesContainer) {
+    return;
+  }
+
+  const slides = Array.from(slidesContainer.children).filter(
+    (child) => child.tagName && child.tagName.toLowerCase() === "section",
   );
   const allSlideAudits = slides.map((section, index) =>
     inspectSlide(section, index),
@@ -2055,11 +3373,39 @@ function getOverflowTolerance(size) {
   return Math.max(8, Math.round(size * 0.05));
 }
 
-function updateResponsiveMediaLayout() {
-  document
+function isElementLayoutMeasurable(element) {
+  const section = element.closest("section");
+  if (!section) {
+    return false;
+  }
+
+  if (section.hidden || section.style.display === "none") {
+    return false;
+  }
+
+  if (window.getComputedStyle(section).display === "none") {
+    return false;
+  }
+
+  const parent = element.parentElement;
+  if (!parent || parent.clientWidth === 0 || parent.clientHeight === 0) {
+    return false;
+  }
+
+  return true;
+}
+
+function updateResponsiveMediaLayout(
+  slidesContainer = getPrimarySlidesContainer(),
+) {
+  if (document.body.dataset.overviewOpen === "true" || !slidesContainer) {
+    return;
+  }
+
+  slidesContainer
     .querySelectorAll(".image-element")
     .forEach(updateResponsiveImageLayout);
-  document
+  slidesContainer
     .querySelectorAll(".mermaid-element, .code-element, .table-element")
     .forEach(updateResponsiveMediaBudget);
 }
@@ -2068,7 +3414,13 @@ function updateResponsiveImageLayout(figure) {
   const frame = figure.querySelector(".image-frame");
   const img = figure.querySelector("img");
 
-  if (!frame || !img || !img.naturalWidth || !img.naturalHeight) {
+  if (
+    !frame ||
+    !img ||
+    !img.naturalWidth ||
+    !img.naturalHeight ||
+    !isElementLayoutMeasurable(figure)
+  ) {
     return;
   }
 
@@ -2107,9 +3459,14 @@ function updateResponsiveImageLayout(figure) {
 
   img.style.width = `${displayWidth}px`;
   img.style.height = `${displayHeight}px`;
+  figure.dataset.responsiveSized = "true";
 }
 
 function updateResponsiveMediaBudget(element) {
+  if (!isElementLayoutMeasurable(element)) {
+    return;
+  }
+
   const target = element.classList.contains("mermaid-element")
     ? element.querySelector(".mermaid-frame")
     : element.matches(".code-element, .table-element")
@@ -2141,7 +3498,8 @@ function measureAvailableSpace(element) {
     (child) => child !== element,
   );
   const occupiedHeight = siblings.reduce(
-    (sum, child) => sum + child.getBoundingClientRect().height,
+    (sum, child) =>
+      sum + (child.offsetHeight || child.getBoundingClientRect().height),
     0,
   );
 
@@ -2500,7 +3858,7 @@ function escapeHtml(text) {
 }
 
 function normalizeExportMode(value) {
-  if (value === "pdf" || value === "pptx") {
+  if (value === "pdf" || value === "pptx" || value === "video") {
     return value;
   }
 

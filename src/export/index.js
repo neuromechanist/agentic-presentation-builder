@@ -8,6 +8,15 @@ import { markdownToHtml } from "../utils/markdown.js";
 import { startLocalPresentationServer } from "../utils/local-presentation-server.js";
 import { resolveChromeExecutablePath } from "../utils/chrome.js";
 import { exportNativePptx } from "./pptx-native.js";
+import { exportPresentationToHtml } from "./html-standalone.js";
+import { exportPresentationToVideo } from "./video.js";
+import { packPresentation } from "./pack.js";
+
+export {
+  exportPresentationToHtml,
+  exportPresentationToVideo,
+  packPresentation,
+};
 
 export async function exportPresentation(options) {
   switch (options.format) {
@@ -15,6 +24,14 @@ export async function exportPresentation(options) {
       return exportPresentationToPdf(options);
     case "pptx":
       return exportPresentationToPptx(options);
+    case "html":
+      return exportPresentationToHtml(options);
+    case "mp4":
+    case "webm":
+      return exportPresentationToVideo(options);
+    case "zip":
+    case "apb":
+      return packPresentation(options);
     default:
       throw new Error(`Unsupported export format: ${options.format}`);
   }
@@ -61,6 +78,7 @@ async function exportPresentationToPptxNative(options) {
     await exportNativePptx({
       presentationPath: options.presentationPath,
       outputPath: options.outputPath,
+      chromePath: options.chromePath,
     });
     return;
   }
@@ -89,6 +107,7 @@ async function exportPresentationToPptxNative(options) {
         presentationPath: options.presentationPath,
         outputPath: options.outputPath,
         mermaidRenderer,
+        chromePath: options.chromePath,
       });
     } finally {
       await rm(tempDirectory, { force: true, recursive: true });

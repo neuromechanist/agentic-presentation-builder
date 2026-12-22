@@ -51,6 +51,7 @@ function parseSlide(slide, index) {
     layout: slide.layout || "single-column",
     background: slide.background || null,
     transition: slide.transition || "slide",
+    duration: typeof slide.duration === "number" ? slide.duration : null,
     speakerNotes: slide.speakerNotes || null,
     elements: slide.elements.map((element, elemIndex) =>
       parseElement(element, elemIndex),
