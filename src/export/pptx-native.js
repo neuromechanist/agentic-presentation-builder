@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, mkdir } from "node:fs/promises";
 import { dirname, extname, resolve as resolvePath, basename } from "node:path";
@@ -321,7 +322,7 @@ async function rasterizeSvgAsset(
   const isContent = typeof svgInput === "object" && svgInput !== null;
   const displayLabel = label || (isContent ? "inline-svg" : String(svgInput));
   const cacheKey = isContent
-    ? `content:${svgInput.svgContent.length}:${svgInput.svgContent.slice(0, 64)}|${width}x${height}`
+    ? `content:${createHash("sha256").update(svgInput.svgContent).digest("hex")}|${width}x${height}`
     : `path:${svgInput}|${width}x${height}`;
 
   if (ctx.svgCache.has(cacheKey)) {
@@ -550,15 +551,90 @@ async function readImageDimensionsFromFile(filePath) {
   }
 }
 
-function readImageDimensionsFromDataUri(dataUri) {
-  const match = dataUri.match(/^data:image\/[^;]+;base64,(.+)$/i);
-  if (!match) return null;
-  try {
-    const buf = Buffer.from(match[1], "base64");
-    return readImageDimensionsFromBuffer(buf);
-  } catch {
-    return null;
+const VALIDATED_RASTER_MIMES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/jpg",
+  "image/gif",
+  "image/webp",
+]);
+
+function decodePercentEncodedBytes(raw) {
+  const bytes = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (ch === "%") {
+      if (i + 2 >= raw.length) return null;
+      const hex = raw.slice(i + 1, i + 3);
+      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+      bytes.push(parseInt(hex, 16));
+      i += 2;
+    } else {
+      const code = raw.charCodeAt(i);
+      if (code > 0xff) {
+        for (const b of Buffer.from(ch, "utf-8")) bytes.push(b);
+      } else {
+        bytes.push(code);
+      }
+    }
   }
+  return Buffer.from(bytes);
+}
+
+function normalizeRasterDataUri(dataUri) {
+  const commaIdx = dataUri.indexOf(",");
+  if (commaIdx === -1) {
+    return { error: "Malformed image data URI: missing comma separator" };
+  }
+
+  const header = dataUri.slice(0, commaIdx);
+  const rawBody = dataUri.slice(commaIdx + 1);
+  const headerMatch = header.match(/^data:(image\/[a-z0-9.+-]+)((?:;[^;,]+)*)$/i);
+  if (!headerMatch) {
+    return { error: "Malformed image data URI header" };
+  }
+
+  const mime = headerMatch[1].toLowerCase();
+  const params = headerMatch[2] || "";
+  const isBase64 = params
+    .split(";")
+    .some((p) => p.trim().toLowerCase() === "base64");
+
+  let buf;
+  if (isBase64) {
+    const compact = rawBody.replace(/\s+/g, "");
+    if (
+      compact.length === 0 ||
+      compact.length % 4 !== 0 ||
+      !/^[A-Za-z0-9+/]*={0,2}$/.test(compact)
+    ) {
+      return { error: "Malformed base64 image data URI payload" };
+    }
+    buf = Buffer.from(compact, "base64");
+  } else {
+    if (!rawBody) {
+      return { error: "Empty URL-encoded image data URI payload" };
+    }
+    buf = decodePercentEncodedBytes(rawBody);
+    if (!buf) {
+      return { error: "Malformed percent-encoding in image data URI payload" };
+    }
+  }
+
+  if (buf.length === 0) {
+    return { error: "Empty image data URI payload" };
+  }
+
+  const dims = readImageDimensionsFromBuffer(buf);
+  if (VALIDATED_RASTER_MIMES.has(mime) && !dims) {
+    return { error: `Invalid or corrupt ${mime} data URI payload` };
+  }
+
+  return {
+    data: `data:${mime};base64,${buf.toString("base64")}`,
+    width: dims?.width || null,
+    height: dims?.height || null,
+  };
 }
 
 async function fetchRemoteImageAsSource(
@@ -692,11 +768,15 @@ async function resolveImageSource(
         height: raster.height,
       };
     }
-    const dims = readImageDimensionsFromDataUri(src);
+    const normalized = normalizeRasterDataUri(src);
+    if (normalized.error) {
+      recordWarning(ctx, slideIndex, warningCodeError, normalized.error);
+      return null;
+    }
     return {
-      imageInput: { data: src },
-      width: dims?.width || null,
-      height: dims?.height || null,
+      imageInput: { data: normalized.data },
+      width: normalized.width,
+      height: normalized.height,
     };
   }
 

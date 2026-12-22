@@ -775,7 +775,14 @@ function convertSequence(input) {
         }
 
         if (MATH_WRAPPER_COMMANDS.has(cmd)) {
-          const arg = readArgument(input, i);
+          let cursor = i;
+          if (cmd === "operatorname") {
+            const starPos = skipSpaces(input, cursor);
+            if (input[starPos] === "*") {
+              cursor = starPos + 1;
+            }
+          }
+          const arg = readArgument(input, cursor);
           out += convertSequence(arg.content);
           i = arg.nextIndex;
           continue;
@@ -954,7 +961,14 @@ function readArgument(str, startIdx) {
       LITERAL_TEXT_COMMANDS.has(cmd) ||
       MATH_WRAPPER_COMMANDS.has(cmd)
     ) {
-      const arg1 = readArgument(str, end);
+      let cursor = end;
+      if (cmd === "operatorname") {
+        const starPos = skipSpaces(str, cursor);
+        if (str[starPos] === "*") {
+          cursor = starPos + 1;
+        }
+      }
+      const arg1 = readArgument(str, cursor);
       return { content: str.slice(i, arg1.nextIndex), nextIndex: arg1.nextIndex };
     }
 

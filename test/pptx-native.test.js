@@ -120,6 +120,7 @@ test("pptx-math pure-Node unit tests", async (t) => {
       latexToUnicode("\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}"),
       "(a b\nc d)",
     );
+    assert.equal(latexToUnicode("\\operatorname*{argmax}_x f"), "argmaxₓ f");
   });
 });
 
@@ -888,6 +889,104 @@ test("native pptx exporter", async (t) => {
     assert.ok(
       result.warnings.some((w) => w.slideIndex === 2 && w.code === "IMAGE_LOAD_ERROR"),
       "slide 3 should also record IMAGE_LOAD_ERROR even on cached remote failure",
+    );
+  });
+
+  await t.test("hashes inline SVG data URIs by full content and validates/normalizes malformed and URL-encoded data URIs", async () => {
+    // 1x1 valid PNG bytes
+    const tinyPng = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    const tinyPngPath = join(tempDir, "tiny-stub.png");
+    await writeFile(tinyPngPath, tinyPng);
+
+    // Percent-encode every byte of the 1x1 PNG to form a valid URL-encoded data:image/png,... URI
+    const urlEncodedPng =
+      "data:image/png," +
+      Array.from(tinyPng, (b) => `%${b.toString(16).padStart(2, "0")}`).join("");
+
+    // Two same-length SVG data URIs sharing >64 identical prefix chars, differing only in fill color
+    const svgPrefix =
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="100" height="100"><rect x="0" y="0" width="100" height="100" fill="';
+    const redSvgUri = `data:image/svg+xml;base64,${Buffer.from(`${svgPrefix}#ff0000"/></svg>`).toString("base64")}`;
+    const blueSvgUri = `data:image/svg+xml;base64,${Buffer.from(`${svgPrefix}#0000ff"/></svg>`).toString("base64")}`;
+    assert.equal(redSvgUri.length, blueSvgUri.length, "fixture SVGs must have identical length");
+
+    const deckPath = join(tempDir, "data-uri-edge-cases.json");
+    const deck = {
+      presentation: {
+        metadata: {
+          title: "Data URI Validation & SVG Hash",
+          theme: "dark",
+          aspectRatio: "16:9",
+        },
+        slides: [
+          {
+            id: "svg-hash-slide",
+            layout: "two-column",
+            elements: [
+              { type: "image", src: redSvgUri, position: { area: "left" } },
+              { type: "image", src: blueSvgUri, position: { area: "right" } },
+            ],
+          },
+          {
+            id: "data-uri-validation-slide",
+            layout: "two-column",
+            background: "data:image/png;base64,abc",
+            elements: [
+              {
+                type: "image",
+                src: "data:image/png;base64,abc",
+                position: { area: "left" },
+              },
+              {
+                type: "image",
+                src: urlEncodedPng,
+                position: { area: "right" },
+              },
+            ],
+          },
+        ],
+      },
+    };
+    await writeFile(deckPath, JSON.stringify(deck, null, 2), "utf-8");
+
+    let svgRenderCalls = 0;
+    const output = join(tempDir, "data-uri-edge-cases.pptx");
+    const result = await exportNativePptx({
+      presentationPath: deckPath,
+      outputPath: output,
+      svgRenderer: async () => {
+        svgRenderCalls += 1;
+        return { path: tinyPngPath, width: 100, height: 100 };
+      },
+    });
+
+    assert.equal(
+      svgRenderCalls,
+      2,
+      "same-length inline SVGs differing after char 64 must not collide in svgCache",
+    );
+
+    const zip = await readPptxZip(output);
+    const slide2Xml = await getSlideXml(zip, 2);
+
+    assert.ok(
+      slide2Xml.includes('<a:srgbClr val="0F172A"/>'),
+      "malformed base64 background data URI should fall back to theme background",
+    );
+    assert.ok(
+      slide2Xml.includes("<p:pic>"),
+      "valid URL-encoded data:image/png,... should normalize and embed cleanly",
+    );
+    assert.ok(
+      result.warnings.some((w) => w.slideIndex === 1 && w.code === "BACKGROUND_LOAD_ERROR"),
+      "malformed base64 background data URI should emit BACKGROUND_LOAD_ERROR",
+    );
+    assert.ok(
+      result.warnings.some((w) => w.slideIndex === 1 && w.code === "IMAGE_LOAD_ERROR"),
+      "malformed base64 image data URI should emit IMAGE_LOAD_ERROR",
     );
   });
 
