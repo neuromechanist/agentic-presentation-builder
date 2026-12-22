@@ -54,8 +54,8 @@ async function closeServerSafely(runtime) {
   try {
     runtime?.server?.httpServer?.closeAllConnections?.();
     await runtime?.server?.close();
-  } catch {
-    // ignore cleanup error
+  } catch (error) {
+    console.warn(`Server cleanup warning: ${error.message}`);
   }
 }
 
@@ -216,16 +216,30 @@ describe('platform-v1 end-to-end smoke suite', () => {
       });
       const page = await browser.newPage();
       await page.setViewport({ width: 1280, height: 720 });
-      await page.goto(pathToFileURL(outputPath).toString(), {
+      await page.setOfflineMode(true);
+      const docUrl = pathToFileURL(outputPath).toString();
+      const unexpectedRequests = [];
+      page.on('request', (request) => {
+        const url = request.url();
+        if (url !== docUrl && !url.startsWith('data:')) {
+          unexpectedRequests.push(url);
+        }
+      });
+      await page.goto(docUrl, {
         waitUntil: 'load',
       });
+      assert.deepEqual(
+        unexpectedRequests,
+        [],
+        `expected zero non-data: requests in offline standalone HTML, got: ${unexpectedRequests.join(', ')}`,
+      );
 
       await page.keyboard.press('Escape');
       await page.waitForSelector('.overview-card', { timeout: 5000 });
       const cardCount = await page.evaluate(
         () => document.querySelectorAll('.overview-card').length,
       );
-      assert.ok(cardCount >= 1, 'expected overview cards in standalone HTML');
+      assert.equal(cardCount, 3, 'expected 3 overview cards in standalone HTML');
     } finally {
       await browser?.close();
     }
@@ -246,15 +260,14 @@ describe('platform-v1 end-to-end smoke suite', () => {
     );
     assert.ok(slideEntries.length > 0, 'expected PPTX slide XML entries');
 
-    let foundDarkBg = false;
     for (const entry of slideEntries) {
       const xml = await zip.files[entry].async('string');
-      if (/0F172A/i.test(xml)) {
-        foundDarkBg = true;
-        break;
-      }
+      assert.match(
+        xml,
+        /<p:bg>[\s\S]*?<a:srgbClr val="0F172A"[\s\S]*?<\/p:bg>/i,
+        `expected dark background 0F172A inside <p:bg> in ${entry}`,
+      );
     }
-    assert.ok(foundDarkBg, 'expected dark background 0F172A in PPTX XML');
   });
 
   test('PDF export produces a valid PDF document', async (t) => {
@@ -317,8 +330,11 @@ describe('platform-v1 end-to-end smoke suite', () => {
       readFileSync(join(examplesDir, 'hello-world.json'), 'utf-8'),
     );
     const notesSecret = 'E2E_INTERNAL_SPEAKER_NOTE_TOKEN_42';
+    const dataBgUri =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
     deck.presentation.metadata.controls = { showNotes: true };
     deck.presentation.slides[0].speakerNotes = notesSecret;
+    deck.presentation.slides[0].background = dataBgUri;
 
     const deckPath = join(tempDir, 'live-viewer-deck.json');
     writeFileSync(deckPath, JSON.stringify(deck, null, 2), 'utf-8');
@@ -369,6 +385,19 @@ describe('platform-v1 end-to-end smoke suite', () => {
       });
       assert.equal(visibleNotesEl, false, 'speaker notes element must not be visible');
 
+      // data:image/png slide background renders on Reveal.js slide background content
+      const slideBgImage = await page.evaluate(() => {
+        const bgEl = document.querySelector(
+          '.backgrounds .slide-background .slide-background-content',
+        );
+        return bgEl ? window.getComputedStyle(bgEl).backgroundImage : 'none';
+      });
+      assert.match(
+        slideBgImage,
+        /url\("?data:image\/png;base64,/i,
+        `expected data:image/png background on .slide-background-content, got: ${slideBgImage}`,
+      );
+
       // Escape opens the responsive overview grid
       await page.keyboard.press('Escape');
       await page.waitForFunction(
@@ -382,6 +411,21 @@ describe('platform-v1 end-to-end smoke suite', () => {
         () => document.querySelectorAll('#slide-overview-overlay .overview-card').length,
       );
       assert.equal(overviewCount, deck.presentation.slides.length);
+
+      // Matching overview thumbnail viewport also preserves the data:image/png background
+      const overviewBgImage = await page.evaluate(() => {
+        const viewport = document.querySelector(
+          '#slide-overview-overlay .overview-card[data-slide-index="0"] .overview-thumb-viewport',
+        );
+        return viewport
+          ? window.getComputedStyle(viewport).backgroundImage
+          : 'none';
+      });
+      assert.match(
+        overviewBgImage,
+        /url\("?data:image\/png;base64,/i,
+        `expected data:image/png background on overview thumbnail viewport, got: ${overviewBgImage}`,
+      );
 
       // Escape closes the overview grid
       await page.keyboard.press('Escape');

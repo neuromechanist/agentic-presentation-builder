@@ -17,6 +17,8 @@ The `Settings` button controls:
 - warning and fit-overlay visibility
 - presenter view launch
 - audience screen launch
+- open companion editor (`E`)
+- open another deck
 - keyboard shortcuts help
 
 ## Presenter notes
@@ -101,13 +103,13 @@ Video export options (for `--format mp4|webm`):
 - `--ffmpeg-path <path>`: explicit path to the `ffmpeg` executable
 
 The same commands (`validate`, `present`, `export`, `pack`, `shoot`) are available zero-clone through the `apb` CLI, for example
-`bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 export ~/slides/demo.json --format pptx`.
+`bunx github:neuromechanist/agentic-presentation-builder#<release-tag> export ~/slides/demo.json --format pptx` (the new `pack`, `shoot`, and extended export formats require the `platform-v1` / `v0.2.0+` release).
 See [Getting Started](getting-started.md#run-as-a-cli-no-clone).
 
 Native PPTX limitations:
 
 - Fragment animations are not yet mapped to PowerPoint entrance effects
-- Mermaid diagrams need a Chrome binary; without one they fall back to source code placeholders
+- Native PPTX decks containing Mermaid diagrams require a Chrome binary (export fails without one)
 - Custom theme fonts are not embedded
 
 There is no native ODP writer yet. If you need OpenDocument Presentation output, export to `pptx` first and convert that file in LibreOffice.

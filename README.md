@@ -46,22 +46,24 @@ straight from this repository with `bunx`/`npx`, pinned to a release tag for rep
 
 ```bash
 # Validate a deck against the JSON schema
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 validate deck.json --json
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> validate deck.json --json
 
 # Serve the deck on a local presentation server
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 present deck.json --open
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> present deck.json --open
 
 # Export the deck (pdf default; pptx, html, mp4, webm, zip, apb available)
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 export deck.json --format pdf
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> export deck.json --format pdf
 
 # Pack a deck and its local assets into a portable .apb/.zip archive
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 pack deck.json --output deck.apb
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> pack deck.json --output deck.apb
 
 # Screenshot every slide at full HD for visual QC
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 shoot deck.json --out ./qc
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> shoot deck.json --out ./qc
 ```
 
-`npx github:neuromechanist/agentic-presentation-builder#v0.1.6 <command>` works the same way.
+Replace `<release-tag>` with a published tag (for example `v0.2.0`; `pack`, `shoot`, and the
+`html`/`mp4`/`webm`/`zip`/`apb` export formats require the `platform-v1` / `v0.2.0+` release).
+`npx github:neuromechanist/agentic-presentation-builder#<release-tag> <command>` works the same way.
 The five subcommands (`validate`, `present`, `export`, `pack`, `shoot`) share the same code
 paths as the `npm run` / `bun run` scripts; `apb <command> --help` prints each command's full
 option list. For repeated authoring, clone once and run `npm run validate|present|export|pack:deck|shoot`

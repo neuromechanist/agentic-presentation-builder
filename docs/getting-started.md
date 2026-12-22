@@ -22,14 +22,16 @@ decks straight from the repository with `bunx`/`npx`, without cloning or an npm 
 release tag for reproducibility:
 
 ```bash
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 validate deck.json --json
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 present deck.json --open
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 export deck.json --format pdf
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 pack deck.json --output deck.apb
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 shoot deck.json --out ./qc
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> validate deck.json --json
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> present deck.json --open
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> export deck.json --format pdf
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> pack deck.json --output deck.apb
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> shoot deck.json --out ./qc
 ```
 
-`npx github:neuromechanist/agentic-presentation-builder#v0.1.6 <command>` works the same way,
+Replace `<release-tag>` with a published tag (for example `v0.2.0`; `pack`, `shoot`, and the
+`html`/`mp4`/`webm`/`zip`/`apb` export formats require the `platform-v1` / `v0.2.0+` release).
+`npx github:neuromechanist/agentic-presentation-builder#<release-tag> <command>` works the same way,
 and `apb <command> --help` prints each command's options. The `validate`, `present`, `export`,
 `pack`, and `shoot` subcommands are the same code paths as the `npm run` / `bun run` scripts
 below. Supported export formats include `pdf`, `pptx`, `html`, `mp4`, `webm`, `zip`, and `apb`.
@@ -67,15 +69,14 @@ Repo-hosted deck from `public/`:
 http://localhost:3000/?presentation=./public/my-deck.json
 ```
 
-## Validate and lint before opening
+## Validate before opening
 
 ```bash
 npm run validate -- examples/image-demo.json
 npm run validate -- examples/image-demo.json --json
-npm run lint
 ```
 
-Use `--json` when an agent or script needs structured validation output, and `npm run lint` to run ESLint on `src/`.
+Use `--json` when an agent or script needs structured validation output. For linting the engine source code (`src/`), see `npm run lint` in [Development](development.md#core-commands).
 
 ## Pack a portable archive
 

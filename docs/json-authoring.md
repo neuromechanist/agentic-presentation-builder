@@ -24,7 +24,7 @@ Common metadata fields:
 - `author`, `description`: optional descriptive metadata
 - `theme`: `default`, `light`, `dark`, `academic`, `minimal`
 - `aspectRatio`: `16:9` or `4:3`
-- `controls.slideNumbers`, `controls.progress`, `controls.showNotes` (`showNotes` is a legacy compatibility flag; in the browser, speaker notes are displayed only in Presenter View via `S` on URL-backed decks)
+- `controls.slideNumbers`, `controls.progress`, `controls.showNotes` (`showNotes` is a legacy compatibility flag; in the browser, speaker notes are displayed only in Presenter View via `S` on URL-backed decks — hidden, not access-controlled; notes remain in the deck JSON, page source, `.apb`/`.zip` archives, and PPTX exports)
 - `branding.logo`: optional persistent corner logo overlay with `src`, `alt`, `position` (`top-left`, `top-right`, `bottom-left`, `bottom-right`), `size`, `margin`, `opacity`, and `exclude` (slide IDs or layouts)
 - `customTheme.colors` and `customTheme.fonts`
 
