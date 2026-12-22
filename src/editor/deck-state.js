@@ -24,6 +24,25 @@ const VALID_AREAS = new Set([
   'center',
 ]);
 
+const LAYOUT_DEFAULT_AREA = {
+  'single-column': 'content',
+  'two-column': 'left',
+  title: 'center',
+  blank: 'content',
+};
+
+const LAYOUT_ALLOWED_AREAS = {
+  title: new Set(['center', 'header', 'footer']),
+  'two-column': new Set(['header', 'left', 'right', 'footer']),
+  'single-column': new Set(['header', 'content', 'footer']),
+  blank: new Set(['header', 'content', 'footer']),
+};
+
+const URL_BEARING_KEYS = new Set(['src', 'background', 'href', 'url', 'poster']);
+const BLOB_DIRECT_URL_PATTERN = /^\s*blob:/i;
+const BLOB_CSS_URL_PATTERN = /url\(\s*['"]?\s*blob:/i;
+const BLOB_MARKDOWN_PATTERN = /\bblob:(?:https?:\/\/|null\/)/i;
+
 const ALLOWED_SLIDE_META_FIELDS = [
   'id',
   'title',
@@ -135,34 +154,47 @@ function makeUniqueSequentialSlideId(preferredNumber, existingIds) {
   return `slide-${counter}`;
 }
 
-function findBlobUrlPaths(deck) {
+function findBlobUrlPaths(rootValue) {
   const found = [];
-  const isBlobUrl = (value) =>
-    typeof value === 'string' && value.trim().toLowerCase().startsWith('blob:');
+  const seen = new WeakSet();
 
-  const logoSrc = deck?.presentation?.metadata?.branding?.logo?.src;
-  if (isBlobUrl(logoSrc)) {
-    found.push('/presentation/metadata/branding/logo/src');
-  }
+  const walk = (value, currentPath, key) => {
+    if (typeof value === 'string') {
+      const normalizedKey = typeof key === 'string' ? key.toLowerCase() : '';
+      const isDirectBlobUrl =
+        URL_BEARING_KEYS.has(normalizedKey) &&
+        BLOB_DIRECT_URL_PATTERN.test(value);
+      const isEmbeddedBlobUrl =
+        BLOB_CSS_URL_PATTERN.test(value) || BLOB_MARKDOWN_PATTERN.test(value);
 
-  const slides = deck?.presentation?.slides;
-  if (Array.isArray(slides)) {
-    slides.forEach((slide, slideIndex) => {
-      if (isBlobUrl(slide?.background)) {
-        found.push(`/presentation/slides/${slideIndex}/background`);
+      if (isDirectBlobUrl || isEmbeddedBlobUrl) {
+        found.push(currentPath || '/');
       }
-      if (Array.isArray(slide?.elements)) {
-        slide.elements.forEach((element, elementIndex) => {
-          if (element?.type === 'image' && isBlobUrl(element.src)) {
-            found.push(
-              `/presentation/slides/${slideIndex}/elements/${elementIndex}/src`,
-            );
-          }
-        });
-      }
-    });
-  }
+      return;
+    }
 
+    if (!value || typeof value !== 'object') {
+      return;
+    }
+
+    if (seen.has(value)) {
+      return;
+    }
+    seen.add(value);
+
+    if (Array.isArray(value)) {
+      value.forEach((item, index) => {
+        walk(item, `${currentPath}/${index}`, null);
+      });
+      return;
+    }
+
+    for (const [childKey, childValue] of Object.entries(value)) {
+      walk(childValue, `${currentPath}/${childKey}`, childKey);
+    }
+  };
+
+  walk(rootValue, '', null);
   return found;
 }
 
@@ -174,10 +206,96 @@ function createBlobUrlValidationResult(blobPaths) {
       severity: 'error',
       path,
       message: 'Canonical deck must not contain temporary blob: URLs.',
-      suggestion: 'Use a relative asset path (e.g., ./assets/image.png) or a data:/https: URL.',
+      suggestion:
+        'Use a relative asset path (e.g., ./assets/image.png) or a data:/https: URL.',
     })),
     warnings: [],
   };
+}
+
+function validateCandidateDeck(candidate) {
+  let validation;
+  try {
+    validation = validatePresentation(candidate);
+  } catch (error) {
+    return {
+      valid: false,
+      errors: [
+        {
+          code: 'validation-exception',
+          severity: 'error',
+          path: '/',
+          message:
+            error instanceof Error
+              ? error.message
+              : 'Deck validation failed unexpectedly.',
+          suggestion:
+            'Ensure the deck matches { presentation: { metadata, slides: [...] } }.',
+        },
+      ],
+      warnings: [],
+    };
+  }
+
+  if (!validation.valid) {
+    return validation;
+  }
+
+  const blobPaths = findBlobUrlPaths(candidate);
+  if (blobPaths.length > 0) {
+    return createBlobUrlValidationResult(blobPaths);
+  }
+
+  return validation;
+}
+
+function renumberAreaOrders(elements) {
+  const nextOrderByArea = new Map();
+
+  for (const element of elements) {
+    if (!isPlainObject(element)) {
+      continue;
+    }
+
+    const area = element.position?.area || 'content';
+    const order = nextOrderByArea.get(area) ?? 0;
+    if (isPlainObject(element.position)) {
+      element.position.order = order;
+    } else {
+      element.position = { area, order };
+    }
+    nextOrderByArea.set(area, order + 1);
+  }
+}
+
+function remapAreasForLayout(slide, nextLayout) {
+  const allowedAreas = LAYOUT_ALLOWED_AREAS[nextLayout];
+  if (!allowedAreas || !Array.isArray(slide.elements)) {
+    return;
+  }
+
+  const fallbackArea = LAYOUT_DEFAULT_AREA[nextLayout] || 'content';
+  let remapped = false;
+
+  for (const element of slide.elements) {
+    if (!isPlainObject(element)) {
+      continue;
+    }
+
+    const currentArea = element.position?.area || 'content';
+    if (!allowedAreas.has(currentArea)) {
+      if (isPlainObject(element.position)) {
+        element.position.area = fallbackArea;
+      } else {
+        element.position = { area: fallbackArea, order: 0 };
+      }
+      remapped = true;
+    }
+  }
+
+  if (remapped) {
+    renumberAreaOrders(slide.elements);
+  }
 }
 
 function mergeNestedObjectField(existingObj, patchObj) {
@@ -226,7 +344,7 @@ export function createDefaultSlide(template = 'single-column', index = 0) {
           {
             type: 'text',
             content: '# Presentation Title',
-            position: { area: 'header', order: 0 },
+            position: { area: 'center', order: 0 },
             style: {
               fontSize: 'xxl',
               alignment: 'center',
@@ -236,7 +354,7 @@ export function createDefaultSlide(template = 'single-column', index = 0) {
           {
             type: 'text',
             content: 'Add a subtitle or presenter details',
-            position: { area: 'content', order: 0 },
+            position: { area: 'center', order: 1 },
             style: {
               fontSize: 'large',
               alignment: 'center',
@@ -405,7 +523,7 @@ export function addSlide(deck, afterIndex, template = 'single-column') {
   const { slides } = nextDeck.presentation;
 
   const insertIndex =
-    afterIndex === undefined
+    afterIndex == null
       ? slides.length
       : clampIndex(afterIndex + 1, 0, slides.length);
 
@@ -469,6 +587,17 @@ export function updateSlideMeta(deck, index, patch) {
   assertSlideIndex(slides, index);
 
   const slide = slides[index];
+  const previousLayout = slide.layout || 'single-column';
+
+  if (Object.hasOwn(patch, 'id') && !isEmptyOptionalValue(patch.id)) {
+    const duplicate = slides.some(
+      (otherSlide, otherIndex) =>
+        otherIndex !== index && otherSlide.id === patch.id,
+    );
+    if (duplicate) {
+      throw new Error(`Duplicate slide id: "${patch.id}"`);
+    }
+  }
 
   for (const field of ALLOWED_SLIDE_META_FIELDS) {
     if (!Object.hasOwn(patch, field)) {
@@ -483,22 +612,44 @@ export function updateSlideMeta(deck, index, patch) {
     }
   }
 
+  const nextLayout = slide.layout || 'single-column';
+  if (nextLayout !== previousLayout) {
+    remapAreasForLayout(slide, nextLayout);
+  }
+
   return nextDeck;
 }
 
 /**
  * Append a new starter element to the slide at slideIndex.
+ * Defaults area from the slide layout and rejects incompatible areas.
  */
-export function addElement(deck, slideIndex, type, area = 'content') {
+export function addElement(deck, slideIndex, type, area) {
   assertDeckStructure(deck);
   const nextDeck = cloneValue(deck);
   const { slides } = nextDeck.presentation;
 
   assertSlideIndex(slides, slideIndex);
-  const { elements } = slides[slideIndex];
+  const slide = slides[slideIndex];
+  const slideLayout = slide.layout || 'single-column';
+  const resolvedArea =
+    area === undefined ? LAYOUT_DEFAULT_AREA[slideLayout] || 'content' : area;
+
+  if (!VALID_AREAS.has(resolvedArea)) {
+    throw new Error(`Invalid element area: ${resolvedArea}`);
+  }
+
+  const allowedAreas = LAYOUT_ALLOWED_AREAS[slideLayout];
+  if (allowedAreas && !allowedAreas.has(resolvedArea)) {
+    throw new Error(
+      `Area "${resolvedArea}" is not supported by layout "${slideLayout}". Allowed areas: ${Array.from(allowedAreas).join(', ')}`,
+    );
+  }
+
+  const { elements } = slide;
 
   const matchingOrders = elements
-    .filter((element) => (element.position?.area || 'content') === area)
+    .filter((element) => (element.position?.area || 'content') === resolvedArea)
     .map((element) =>
       Number.isInteger(element.position?.order) ? element.position.order : 0,
     );
@@ -506,7 +657,7 @@ export function addElement(deck, slideIndex, type, area = 'content') {
   const nextOrder =
     matchingOrders.length === 0 ? 0 : Math.max(...matchingOrders) + 1;
 
-  elements.push(createDefaultElement(type, area, nextOrder));
+  elements.push(createDefaultElement(type, resolvedArea, nextOrder));
   return nextDeck;
 }
 
@@ -545,6 +696,7 @@ export function moveElement(deck, slideIndex, fromIndex, toIndex) {
 
   const [moved] = elements.splice(fromIndex, 1);
   elements.splice(targetIndex, 0, moved);
+  renumberAreaOrders(elements);
   return nextDeck;
 }
 
@@ -628,7 +780,7 @@ export function parseAndValidateDeckJson(jsonText) {
     };
   }
 
-  const validation = validatePresentation(parsed);
+  const validation = validateCandidateDeck(parsed);
   if (!validation.valid) {
     return {
       ok: false,
@@ -678,11 +830,15 @@ export function createDeckEditorStore(
       : 50;
 
   let canonicalDeck = cloneValue(initialDeck);
+  let savedBaselineJson = JSON.stringify(canonicalDeck);
   let past = [];
   let future = [];
-  let dirty = false;
-  let lastValidation = validatePresentation(canonicalDeck);
+  let lastValidation = validateCandidateDeck(canonicalDeck);
   const listeners = new Set();
+
+  function isDirty() {
+    return JSON.stringify(canonicalDeck) !== savedBaselineJson;
+  }
 
   function pushPast(snapshot) {
     if (historyLimit === 0) {
@@ -698,7 +854,7 @@ export function createDeckEditorStore(
   function getState() {
     return {
       canonicalDeck: cloneValue(canonicalDeck),
-      dirty,
+      dirty: isDirty(),
       lastValidation: cloneValue(lastValidation),
       canUndo: past.length > 0,
       canRedo: future.length > 0,
@@ -708,9 +864,13 @@ export function createDeckEditorStore(
   }
 
   function notify() {
-    const snapshot = getState();
-    for (const listener of listeners) {
-      listener(snapshot);
+    const snapshotListeners = Array.from(listeners);
+    for (const listener of snapshotListeners) {
+      try {
+        listener(getState());
+      } catch {
+        // Isolate subscriber errors so remaining listeners still receive updates.
+      }
     }
   }
 
@@ -719,18 +879,8 @@ export function createDeckEditorStore(
     canonicalDeck = cloneValue(nextDeck);
     pushPast(previousSnapshot);
     future = [];
-    dirty = true;
-    lastValidation = validation;
+    lastValidation = cloneValue(validation);
     notify();
-  }
-
-  function validateCandidateDeck(candidate) {
-    const blobPaths = findBlobUrlPaths(candidate);
-    if (blobPaths.length > 0) {
-      return createBlobUrlValidationResult(blobPaths);
-    }
-
-    return validatePresentation(candidate);
   }
 
   function applyMutation(mutatorFn) {
@@ -777,6 +927,7 @@ export function createDeckEditorStore(
       if (!parsed.ok) {
         return {
           ok: false,
+          changed: false,
           parseError: parsed.parseError,
           validation: parsed.validation,
           state: getState(),
@@ -789,6 +940,17 @@ export function createDeckEditorStore(
     if (!validation.valid) {
       return {
         ok: false,
+        changed: false,
+        parseError: null,
+        validation,
+        state: getState(),
+      };
+    }
+
+    if (JSON.stringify(candidate) === JSON.stringify(canonicalDeck)) {
+      return {
+        ok: true,
+        changed: false,
         parseError: null,
         validation,
         state: getState(),
@@ -798,10 +960,19 @@ export function createDeckEditorStore(
     commitDeck(candidate, validation);
     return {
       ok: true,
+      changed: true,
       parseError: null,
       validation,
       state: getState(),
     };
+  }
+
+  function markSaved() {
+    const wasDirty = isDirty();
+    savedBaselineJson = JSON.stringify(canonicalDeck);
+    if (wasDirty) {
+      notify();
+    }
   }
 
   function undo() {
@@ -811,8 +982,7 @@ export function createDeckEditorStore(
 
     future.push(canonicalDeck);
     canonicalDeck = past.pop();
-    lastValidation = validatePresentation(canonicalDeck);
-    dirty = true;
+    lastValidation = validateCandidateDeck(canonicalDeck);
     notify();
     return true;
   }
@@ -824,8 +994,7 @@ export function createDeckEditorStore(
 
     pushPast(canonicalDeck);
     canonicalDeck = future.pop();
-    lastValidation = validatePresentation(canonicalDeck);
-    dirty = true;
+    lastValidation = validateCandidateDeck(canonicalDeck);
     notify();
     return true;
   }
@@ -874,6 +1043,7 @@ export function createDeckEditorStore(
     getState,
     applyMutation,
     replaceDeck,
+    markSaved,
     undo,
     redo,
     canUndo,

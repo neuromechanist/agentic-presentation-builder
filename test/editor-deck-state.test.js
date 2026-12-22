@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import JSZip from 'jszip';
+import { buildPresentation } from '../src/index.js';
 import { validatePresentation } from '../src/validator/index.js';
 import {
   DEFAULT_IMAGE_PLACEHOLDER_SRC,
@@ -73,20 +75,45 @@ function wrapSlides(slides) {
   };
 }
 
-test('createDefaultSlide produces schema-valid slides for all templates', () => {
+test('createDefaultSlide produces schema-valid slides for all templates and renders starter text', () => {
   const templates = ['single-column', 'two-column', 'title', 'blank'];
+  const expectedSnippets = {
+    'single-column': 'New Slide',
+    'two-column': 'Left Column',
+    title: 'Presentation Title',
+    blank: '',
+  };
 
   for (const [index, template] of templates.entries()) {
     const slide = createDefaultSlide(template, index);
     assert.equal(slide.layout, template);
     assert.ok(slide.id);
 
-    const validation = validatePresentation(wrapSlides([slide]));
+    const deck = wrapSlides([slide]);
+    const validation = validatePresentation(deck);
     assert.equal(
       validation.valid,
       true,
       `Template ${template} failed validation: ${JSON.stringify(validation.errors)}`,
     );
+
+    const built = buildPresentation(deck);
+    if (template === 'title') {
+      assert.deepEqual(
+        slide.elements.map((el) => [el.position.area, el.position.order]),
+        [
+          ['center', 0],
+          ['center', 1],
+        ],
+      );
+      assert.ok(built.slidesHTML.includes('Presentation Title'));
+      assert.ok(built.slidesHTML.includes('Add a subtitle or presenter details'));
+    } else if (expectedSnippets[template]) {
+      assert.ok(
+        built.slidesHTML.includes(expectedSnippets[template]),
+        `Template ${template} missing rendered text "${expectedSnippets[template]}"`,
+      );
+    }
   }
 
   assert.throws(() => createDefaultSlide('unsupported'), /Unknown slide template/);
@@ -139,11 +166,44 @@ test('slide CRUD mutations are immutable and maintain schema invariants', () => 
   );
   assert.equal(JSON.stringify(original), originalJson);
 
-  // addSlide inserts with unique id after target index
+  // addSlide inserts with unique id after target index, and null appends
   const added = addSlide(original, 0, 'two-column');
   assert.equal(added.presentation.slides.length, 3);
   assert.equal(added.presentation.slides[1].layout, 'two-column');
   assert.equal(validatePresentation(added).valid, true);
+
+  const appendedNull = addSlide(original, null, 'blank');
+  assert.equal(appendedNull.presentation.slides.length, 3);
+  assert.equal(appendedNull.presentation.slides[2].layout, 'blank');
+
+  // updateSlideMeta rejects duplicate IDs belonging to another slide
+  assert.throws(
+    () => updateSlideMeta(original, 0, { id: 'details' }),
+    /Duplicate slide id/,
+  );
+
+  // updateSlideMeta remaps stranded element areas when layout changes
+  const toTwoCol = updateSlideMeta(original, 0, { layout: 'two-column' });
+  assert.deepEqual(
+    toTwoCol.presentation.slides[0].elements.map((e) => [
+      e.position.area,
+      e.position.order,
+    ]),
+    [
+      ['left', 0],
+      ['left', 1],
+    ],
+  );
+  const toTitle = updateSlideMeta(toTwoCol, 0, { layout: 'title' });
+  assert.deepEqual(
+    toTitle.presentation.slides[0].elements.map((e) => e.position.area),
+    ['center', 'center'],
+  );
+  const backToSingle = updateSlideMeta(toTwoCol, 0, { layout: 'single-column' });
+  assert.deepEqual(
+    backToSingle.presentation.slides[0].elements.map((e) => e.position.area),
+    ['content', 'content'],
+  );
 
   // duplicateSlide generates unique -copy and -copy-2 IDs
   const dup1 = duplicateSlide(original, 0);
@@ -204,11 +264,42 @@ test('element CRUD mutations handle ordering, required fields, and empty style.c
   );
   assert.equal(validatePresentation(withCallout).valid, true);
 
-  // moveElement reorders elements and clamps bounds
+  // addElement defaults area from slide layout and rejects incompatible areas
+  const twoColWithDefault = addElement(original, 1, 'text');
+  assert.equal(
+    twoColWithDefault.presentation.slides[1].elements[1].position.area,
+    'left',
+  );
+  assert.throws(
+    () => addElement(original, 1, 'text', 'content'),
+    /not supported by layout "two-column"/,
+  );
+  const titleDeck = wrapSlides([createDefaultSlide('title', 0)]);
+  const titleWithDefault = addElement(titleDeck, 0, 'text');
+  assert.equal(titleWithDefault.presentation.slides[0].elements[2].position.area, 'center');
+  assert.throws(
+    () => addElement(titleDeck, 0, 'text', 'left'),
+    /not supported by layout "title"/,
+  );
+  assert.throws(
+    () => addElement(original, 0, 'text', 'left'),
+    /not supported by layout "single-column"/,
+  );
+
+  // moveElement reorders elements, clamps bounds, renumbers position.order, and changes rendered order
   const moved = moveElement(withCallout, 0, 2, -5);
   assert.equal(moved.presentation.slides[0].elements[0].type, 'callout');
   assert.equal(moved.presentation.slides[0].elements[1].type, 'text');
   assert.equal(moved.presentation.slides[0].elements[2].type, 'image');
+  assert.deepEqual(
+    moved.presentation.slides[0].elements.map((e) => e.position.order),
+    [0, 1, 2],
+  );
+  const movedHtml = buildPresentation(moved).slidesHTML;
+  assert.ok(
+    movedHtml.indexOf('Add important context or a takeaway here.') <
+      movedHtml.indexOf('Welcome'),
+  );
 
   // updateElement preserves required fields, ignores type override, and strips empty style.color
   const updated = updateElement(original, 0, 0, {
@@ -265,12 +356,53 @@ test('parseAndValidateDeckJson handles syntax errors, schema errors, and valid J
   assert.equal(okResult.validation.valid, true);
 });
 
-test('createDeckEditorStore manages undo/redo, maxHistory, subscribers, and invalid replacements', () => {
+test('parseAndValidateDeckJson and store handle malformed JSON safely without throwing', () => {
+  const malformedDecks = [
+    { presentation: { metadata: { title: 'Bad' }, slides: {} } },
+    { presentation: { metadata: { title: 'Bad' }, slides: [null] } },
+    { presentation: { metadata: { title: 'Bad' }, slides: [{ elements: {} }] } },
+    { presentation: { metadata: { title: 'Bad' }, slides: [{ elements: [null] }] } },
+    {
+      presentation: {
+        metadata: { title: 'Bad' },
+        slides: [{ elements: [{ type: 'text', content: 5 }] }],
+      },
+    },
+    {
+      presentation: {
+        metadata: { title: 'Bad' },
+        slides: [{ elements: [{ type: 'text', content: null }] }],
+      },
+    },
+  ];
+
+  const store = createDeckEditorStore(createBaseDeck());
+  for (const malformed of malformedDecks) {
+    const parsed = parseAndValidateDeckJson(JSON.stringify(malformed));
+    assert.equal(parsed.ok, false);
+    assert.equal(parsed.validation.valid, false);
+    assert.ok(parsed.validation.errors.length > 0);
+
+    const replaced = store.replaceDeck(malformed);
+    assert.equal(replaced.ok, false);
+    assert.equal(replaced.validation.valid, false);
+
+    const mutated = store.applyMutation(() => malformed);
+    assert.equal(mutated.ok, false);
+    assert.equal(mutated.validation.valid, false);
+  }
+});
+
+test('createDeckEditorStore manages undo/redo, maxHistory, subscribers, markSaved, replaceDeck, and invalid mutations', () => {
   const initial = createBaseDeck();
   const initialSnapshot = JSON.stringify(initial);
   const store = createDeckEditorStore(initial, { maxHistory: 2 });
 
   const notifications = [];
+  const throwingListener = () => {
+    throw new Error('subscriber boom');
+  };
+  const unsubscribeThrow = store.subscribe(throwingListener);
   const unsubscribe = store.subscribe((state) => {
     notifications.push(state.canonicalDeck.presentation.slides.length);
   });
@@ -303,9 +435,53 @@ test('createDeckEditorStore manages undo/redo, maxHistory, subscribers, and inva
   assert.equal(store.redo(), true);
   assert.equal(store.getState().canonicalDeck.presentation.slides.length, 4);
 
-  // New mutation clears redo branch
+  // markSaved clears dirty; editing sets dirty; undo back to saved baseline clears dirty
+  store.markSaved();
+  assert.equal(store.getState().dirty, false);
+
   store.applyMutation((deck) => updateSlideMeta(deck, 0, { title: 'Edited' }));
+  assert.equal(store.getState().dirty, true);
   assert.equal(store.canRedo(), false);
+  assert.equal(store.undo(), true);
+  assert.equal(store.getState().dirty, false);
+
+  // No-op applyMutation leaves history untouched
+  const historyBeforeNoop = store.getState().historySize;
+  const noopMut = store.applyMutation((deck) => reorderSlide(deck, 0, 0));
+  assert.equal(noopMut.ok, true);
+  assert.equal(noopMut.changed, false);
+  assert.equal(store.getState().historySize, historyBeforeNoop);
+
+  // Invalid applyMutation preserves state and history
+  const badMut = store.applyMutation((deck) => {
+    deck.presentation.metadata.title = '';
+    return deck;
+  });
+  assert.equal(badMut.ok, false);
+  assert.equal(badMut.changed, false);
+  assert.equal(store.getState().historySize, historyBeforeNoop);
+
+  // Successful replaceDeck (object + JSON string) and no-op replaceDeck
+  const replacementObj = addSlide(createBaseDeck(), 1, 'blank');
+  const repObjResult = store.replaceDeck(replacementObj);
+  assert.equal(repObjResult.ok, true);
+  assert.equal(repObjResult.changed, true);
+  assert.equal(store.getState().canonicalDeck.presentation.slides.length, 3);
+
+  const repNoop = store.replaceDeck(replacementObj);
+  assert.equal(repNoop.ok, true);
+  assert.equal(repNoop.changed, false);
+
+  const replacementStr = formatDeckJson(
+    updateSlideMeta(replacementObj, 0, { title: 'From JSON String' }),
+  );
+  const repStrResult = store.replaceDeck(replacementStr);
+  assert.equal(repStrResult.ok, true);
+  assert.equal(repStrResult.changed, true);
+  assert.equal(store.getState().canonicalDeck.presentation.slides[0].title, 'From JSON String');
+
+  assert.equal(store.undo(), true);
+  assert.equal(store.getState().canonicalDeck.presentation.slides[0].title, 'Intro');
 
   // Invalid replacement (syntax and schema) preserves last valid state
   const beforeInvalid = store.exportJsonString();
@@ -324,15 +500,25 @@ test('createDeckEditorStore manages undo/redo, maxHistory, subscribers, and inva
 
   // Unsubscribe stops further notifications
   const countBeforeUnsub = notifications.length;
+  unsubscribeThrow();
   unsubscribe();
   store.applyMutation((deck) => updateSlideMeta(deck, 0, { title: 'After Unsub' }));
   assert.equal(notifications.length, countBeforeUnsub);
 });
 
-test('store rejects blob: URLs and preserves portable relative asset paths in JSON and .apb exports', async () => {
+test('store and validator reject blob: URLs in URL fields, CSS url(), and markdown', async () => {
   const blobDeck = createBaseDeck();
   blobDeck.presentation.slides[0].elements[1].src = 'blob:http://localhost:3000/abc-123';
   assert.throws(() => createDeckEditorStore(blobDeck), /blob:/i);
+
+  const cssBlobDeck = createBaseDeck();
+  cssBlobDeck.presentation.slides[0].background = "url('blob:http://localhost:3000/bg-1')";
+  assert.equal(parseAndValidateDeckJson(JSON.stringify(cssBlobDeck)).ok, false);
+
+  const markdownBlobDeck = createBaseDeck();
+  markdownBlobDeck.presentation.slides[0].elements[0].content =
+    '![Leak](blob:null/deadbeef-1234)';
+  assert.equal(parseAndValidateDeckJson(JSON.stringify(markdownBlobDeck)).ok, false);
 
   const deck = createBaseDeck();
   const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -367,4 +553,12 @@ test('store rejects blob: URLs and preserves portable relative asset paths in JS
   assert.equal(packedJson.includes('blob:'), false);
   const packedAsset = await zip.file('assets/chart.png').async('uint8array');
   assert.deepEqual(packedAsset, pngBytes);
+});
+
+test('src/editor/deck-state.js has zero node:* imports', async () => {
+  const source = await readFile(
+    new URL('../src/editor/deck-state.js', import.meta.url),
+    'utf8',
+  );
+  assert.doesNotMatch(source, /\bfrom\s+['"]node:|\bimport\s*\(\s*['"]node:/);
 });
