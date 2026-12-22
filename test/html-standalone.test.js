@@ -396,7 +396,7 @@ test("buildStandaloneHtml restricts local asset inlining to image extensions and
 
     const sections = document.querySelectorAll("#apb-slides > section");
     assert.match(
-      sections[0].getAttribute("data-background"),
+      sections[0].getAttribute("data-background-image"),
       /^data:image\/png;base64,/,
     );
     assert.equal(sections[1].getAttribute("data-background"), "#0f172a");

@@ -46,20 +46,28 @@ straight from this repository with `bunx`/`npx`, pinned to a release tag for rep
 
 ```bash
 # Validate a deck against the JSON schema
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 validate deck.json --json
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> validate deck.json --json
 
 # Serve the deck on a local presentation server
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 present deck.json --open
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> present deck.json --open
 
-# Export the deck (pdf default; pptx/native available)
-bunx github:neuromechanist/agentic-presentation-builder#v0.1.6 export deck.json --format pdf
+# Export the deck (pdf default; pptx, html, mp4, webm, zip, apb available)
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> export deck.json --format pdf
+
+# Pack a deck and its local assets into a portable .apb/.zip archive
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> pack deck.json --output deck.apb
+
+# Screenshot every slide at full HD for visual QC
+bunx github:neuromechanist/agentic-presentation-builder#<release-tag> shoot deck.json --out ./qc
 ```
 
-`npx github:neuromechanist/agentic-presentation-builder#v0.1.6 <command>` works the same way.
-The three subcommands (`validate`, `present`, `export`) are the same code paths as the
-`bun run <name>` scripts; `apb <command> --help` prints each command's full option list. For
-repeated authoring, clone once and run `bun run validate|present|export` to avoid re-resolving
-the git package on every call.
+Replace `<release-tag>` with a published tag (for example `v0.2.0`; `pack`, `shoot`, and the
+`html`/`mp4`/`webm`/`zip`/`apb` export formats require the `platform-v1` / `v0.2.0+` release).
+`npx github:neuromechanist/agentic-presentation-builder#<release-tag> <command>` works the same way.
+The five subcommands (`validate`, `present`, `export`, `pack`, `shoot`) share the same code
+paths as the `npm run` / `bun run` scripts; `apb <command> --help` prints each command's full
+option list. For repeated authoring, clone once and run `npm run validate|present|export|pack:deck|shoot`
+to avoid re-resolving the git package on every call.
 
 ## Exporting
 
@@ -69,11 +77,18 @@ Export a deck directly from the terminal:
 npm run export -- examples/hello-world.json
 npm run export -- examples/hello-world.json --format pptx
 npm run export -- examples/hello-world.json --format pptx --pptx-mode=image
+npm run export -- examples/hello-world.json --format html
+npm run export -- examples/hello-world.json --format mp4 --fps 30 --slide-duration 4
+npm run export -- examples/hello-world.json --format webm --no-fragments
+npm run export -- examples/hello-world.json --format apb
 ```
 
 - `pdf` is the default format and preserves the rendered deck through headless Chrome print export
-- `pptx` (default mode: **native**) converts each slide to real PowerPoint objects: editable text, bullets with nesting, images, callout shapes, code blocks, tables, and speaker notes. Mermaid diagrams are rendered to PNG via headless Chrome and embedded as images. Font sizes scale proportionally to available space so content does not overflow
+- `pptx` (default mode: **native**) converts each slide to real PowerPoint objects with theme colors and fonts, branding logo inset (including SVG rasterization when Chrome is available), LaTeX math rendering, editable text, bullets with nesting, images, callout shapes, code blocks, tables, and speaker notes. Mermaid diagrams are rendered to PNG via headless Chrome and embedded as images. Font sizes scale proportionally to available space so content does not overflow
 - `--pptx-mode=image` falls back to the legacy screenshot-based export (one rendered PNG per slide)
+- `html` builds a self-contained single-file offline HTML presentation with inlined styles, KaTeX fonts, Prism syntax highlighting, local images, and an interactive overview grid
+- `mp4` / `webm` render slide and fragment timelines via headless Chrome and encode video with `ffmpeg` (supports `--fps`, `--slide-duration`, `--fragment-duration`, `--transition-duration`, `--no-fragments`, `--width`, `--height`, `--ffmpeg-path`, and per-slide `duration`)
+- `zip` / `apb` bundle the deck JSON and referenced local assets into a portable archive (also available via `npm run pack:deck` / `apb pack`)
 - `--output <path>` chooses the destination file
 - `--chrome-path <path>` points to a non-standard Chrome or Edge binary
 
@@ -82,7 +97,7 @@ Native ODP export is not implemented yet. The practical path today is `JSON -> P
 **Limitations of native PPTX mode:**
 
 - Reveal.js fragment animations are not yet mapped to PowerPoint entrance effects (planned for a future release)
-- Mermaid diagrams require a Chrome-compatible browser for rendering; without one they appear as source code placeholders
+- Native PPTX decks containing Mermaid diagrams require a Chrome-compatible browser (export fails without one)
 - Custom theme fonts are not embedded in the PPTX; the viewer machine needs the fonts installed
 
 ## Documentation
@@ -137,7 +152,7 @@ The browser audit contains per-slide `fitScore`, `fitSeverity`, `layoutFindings`
 
 **Themes:** [5 built-in + custom](#presentation-metadata) themes with colors and fonts
 
-**Navigation:** Keyboard, touch, [overview mode](#navigation) (Escape), presenter view (S)
+**Navigation & Authoring:** Keyboard, touch, responsive [overview grid](#navigation) (`Escape`/`O`), presenter view (`S`), companion editor (`E`)
 
 ## Minimal Example
 
@@ -176,9 +191,11 @@ View it in one of two ways:
 ## Navigation
 
 - **Arrow keys** / **Space**: Navigate slides
-- **Escape**: Toggle overview mode (grid view with slide titles)
-- **S**: Open presenter view
+- **Escape** / **O**: Toggle the responsive slide overview thumbnail grid
+- **E**: Toggle the companion deck editor drawer (inspector, raw JSON, undo/redo, `.json`/`.apb` download)
+- **S**: Open presenter view (speaker notes are displayed only in Presenter View on URL-backed decks and are hidden, not access-controlled, on public views)
 - **F**: Fullscreen
+- **,**: Open settings panel
 
 ## Examples
 
@@ -330,6 +347,7 @@ View it in one of two ways:
   "layout": "single-column",
   "background": "#F8FAFC",
   "transition": "fade",
+  "duration": 6,
   "speakerNotes": "Remember to emphasize key points",
   "elements": [...]
 }
@@ -365,6 +383,17 @@ View it in one of two ways:
         "slideNumbers": true,
         "progress": true,
         "showNotes": false
+      },
+      "branding": {
+        "logo": {
+          "src": "./assets/logo.svg",
+          "alt": "Organization logo",
+          "position": "bottom-left",
+          "size": "7%",
+          "margin": "2%",
+          "opacity": 1,
+          "exclude": ["title"]
+        }
       },
       "customTheme": {
         "colors": {
@@ -564,15 +593,18 @@ console.log(getValidationReport(presentation));
 npm install        # Install dependencies
 npm run dev        # Start dev server (http://localhost:3000)
 npm run build      # Build for production
+npm run lint       # Lint src/ with ESLint 9
 npm test           # Run tests
 npm run validate   # Validate presentation file
 npm run present    # Serve a deck on a local presentation server
-npm run export     # Export a deck (pdf/pptx)
+npm run export     # Export a deck (pdf/pptx/html/mp4/webm/zip/apb)
+npm run pack:deck  # Bundle a deck and local assets into .apb/.zip
+npm run shoot      # Screenshot every slide for visual QC
 ```
 
-The same `validate` / `present` / `export` commands are exposed as the `apb` CLI for
+The same `validate` / `present` / `export` / `pack` / `shoot` commands are exposed as the `apb` CLI for
 `bunx`/`npx` use without a clone (see [Quick Start](#run-as-a-cli-no-clone-no-npm-publish)).
-`bin/apb.js` dispatches to the `main()` exported from `scripts/{validate,present,export}.js`,
+`bin/apb.js` dispatches to the `main()` exported from `scripts/{validate,present,export,pack,shoot}.js`,
 so both invocation styles share one code path.
 
 ## Project Structure
@@ -580,15 +612,18 @@ so both invocation styles share one code path.
 ```
 agent-presentation/
 ├── src/
+│   ├── editor/           # Companion deck editor drawer and state store
+│   ├── export/           # PDF, native PPTX, standalone HTML, video, and .apb export
 │   ├── parser/           # JSON to structured data
 │   ├── renderer/         # Structured data to HTML
 │   ├── validator/        # JSON schema validation
-│   ├── utils/            # Markdown, theme utilities
+│   ├── utils/            # Markdown, theme, overview grid, archive, and CLI helpers
 │   ├── app.js            # Client-side application
 │   └── styles.css        # Custom styles
 ├── examples/             # Example presentations
 ├── schema/               # JSON schema definition
-├── scripts/              # Validation scripts
+├── scripts/              # CLI entry points
+├── bin/                  # apb CLI dispatcher
 └── index.html            # HTML template
 ```
 

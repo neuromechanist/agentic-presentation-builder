@@ -876,7 +876,8 @@ export function createSlideOverview({
       viewport.style.aspectRatio = `${slideWidth} / ${slideHeight}`;
 
       const bgStyle = resolveSlideBackgroundStyle(
-        section.getAttribute("data-background"),
+        section.getAttribute("data-background-image") ||
+          section.getAttribute("data-background"),
       );
       viewport.style.backgroundColor = bgStyle.backgroundColor;
       if (bgStyle.backgroundImage) {
