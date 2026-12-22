@@ -7,9 +7,13 @@ import Reveal from "reveal.js";
 import { buildPresentation } from "./index-browser.js";
 import { validatePresentation } from "./validator/index.js";
 import {
+  DEFAULT_ARCHIVE_MAX_BYTES,
   createImportedDeckFileCatalog,
+  parseDeckArchive,
   rewriteImportedPresentationAssetPaths,
 } from "./utils/local-deck.js";
+import { isLocalAssetReference } from "./utils/deck-archive.js";
+import { EXAMPLE_DECK_GALLERY } from "./utils/example-gallery.js";
 import { markdownToHtml } from "./utils/markdown-browser.js";
 import {
   buildRecommendations,
@@ -47,11 +51,16 @@ let latestPresenterNextState = { indexh: 0, indexv: 0, indexf: -1 };
 let presenterLivePreviewPollId = null;
 let localDeckObjectUrls = [];
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-let launcherPreservedState = { activeTab: "folder", pastedText: "" };
+const MAX_ARCHIVE_BYTES = DEFAULT_ARCHIVE_MAX_BYTES;
+let launcherPreservedState = { activeTab: "package", pastedText: "" };
+let canonicalPresentationData = null;
+let importedAssetContext = null;
+let latestUnresolvedAssets = [];
 window.__presentationValidation = null;
 window.__presentationAudit = null;
 window.__presentationAgentReport = null;
 window.__presentationOverview = null;
+window.__presentationSource = buildPresentationSourceSnapshot();
 window.__presentationExport = {
   dimensions: null,
   format: exportMode,
@@ -91,11 +100,35 @@ async function loadAndRenderPresentation(
     document.body.classList.toggle("export-mode", isExportMode);
     document.body.dataset.exportFormat = exportMode || "";
     const loading = document.getElementById("loading");
+    loading.classList.remove("launcher-active");
     loading.style.display = "flex";
     loading.innerHTML = "<div>Loading presentation...</div>";
 
-    const resolvedPresentationData =
-      presentationData || (await loadPresentationFromUrl(presentationPath));
+    let resolvedPresentationData;
+    if (presentationData) {
+      resolvedPresentationData = presentationData;
+      if (Object.prototype.hasOwnProperty.call(options, "canonicalPresentationData")) {
+        canonicalPresentationData = options.canonicalPresentationData
+          ? structuredClone(options.canonicalPresentationData)
+          : null;
+      } else if (!canonicalPresentationData) {
+        canonicalPresentationData = structuredClone(presentationData);
+      }
+      if (Object.prototype.hasOwnProperty.call(options, "importedAssetContext")) {
+        importedAssetContext = options.importedAssetContext || null;
+      }
+    } else {
+      const rawPresentationData = await loadPresentationFromUrl(presentationPath);
+      canonicalPresentationData = structuredClone(rawPresentationData);
+      importedAssetContext = null;
+      latestUnresolvedAssets = [];
+      resolvedPresentationData = rewriteRemotePresentationAssetPaths(
+        rawPresentationData,
+        presentationPath,
+      );
+    }
+
+    publishPresentationSource();
     const validationResult = validatePresentation(resolvedPresentationData);
     publishPresentationValidation(validationResult);
     presentationWarningsBySlide = indexWarningsBySlide(
@@ -216,6 +249,10 @@ async function loadAndRenderPresentation(
       bindLayoutAuditEvents(Reveal, scheduleLayoutAudit, slidesContainer);
       setupPresentationSync(Reveal);
       scheduleLayoutAudit();
+
+      if (presentationRole !== "audience" && presentationRole !== "presenter") {
+        renderUnresolvedAssetsBanner(latestUnresolvedAssets);
+      }
     }
 
     console.log("Presentation loaded successfully:", built.metadata.title);
@@ -249,8 +286,123 @@ async function loadPresentationFromUrl(path) {
   return response.json();
 }
 
+function rewriteRemotePresentationAssetPaths(presentationData, deckPath) {
+  const clonedPresentation = structuredClone(presentationData);
+  const deckUrl = new URL(deckPath, window.location.href);
+  const appBaseUrl = new URL("./", document.baseURI);
+  const isSubpathHosted = appBaseUrl.pathname !== "/";
+  const examplesBaseUrl = new URL("./examples/", document.baseURI);
+
+  const brandingLogo =
+    clonedPresentation.presentation?.metadata?.branding?.logo;
+  if (brandingLogo?.src) {
+    brandingLogo.src = resolveRemoteAssetReference(
+      brandingLogo.src,
+      deckUrl,
+      isSubpathHosted,
+      examplesBaseUrl,
+    );
+  }
+
+  for (const slide of clonedPresentation.presentation?.slides || []) {
+    if (slide.background) {
+      slide.background = resolveRemoteAssetReference(
+        slide.background,
+        deckUrl,
+        isSubpathHosted,
+        examplesBaseUrl,
+        { isBackground: true },
+      );
+    }
+
+    for (const element of slide.elements || []) {
+      if (element.type === "image" && element.src) {
+        element.src = resolveRemoteAssetReference(
+          element.src,
+          deckUrl,
+          isSubpathHosted,
+          examplesBaseUrl,
+        );
+      }
+    }
+  }
+
+  return clonedPresentation;
+}
+
+function resolveRemoteAssetReference(
+  assetPath,
+  deckUrl,
+  isSubpathHosted,
+  examplesBaseUrl,
+  { isBackground = false } = {},
+) {
+  if (typeof assetPath !== "string" || assetPath.trim().length === 0) {
+    return assetPath;
+  }
+
+  const trimmed = assetPath.trim();
+  if (trimmed.startsWith("/__agentic__/asset/")) {
+    return assetPath;
+  }
+
+  if (!isLocalAssetReference(trimmed, { isBackground })) {
+    return assetPath;
+  }
+
+  if (trimmed.startsWith("/examples/")) {
+    if (!isSubpathHosted) {
+      return assetPath;
+    }
+
+    return new URL(trimmed.slice("/examples/".length), examplesBaseUrl).href;
+  }
+
+  if (trimmed.startsWith("/")) {
+    return assetPath;
+  }
+
+  try {
+    return new URL(trimmed, deckUrl).href;
+  } catch {
+    return assetPath;
+  }
+}
+
+function buildPresentationSourceSnapshot() {
+  return Object.freeze({
+    kind: presentationSourceKind,
+    path: presentationPath || null,
+    hasLocalAssets: Boolean(importedAssetContext),
+  });
+}
+
+function publishPresentationSource() {
+  window.__presentationSource = buildPresentationSourceSnapshot();
+}
+
+function renderExampleGalleryCards() {
+  return EXAMPLE_DECK_GALLERY.map(
+    (entry) => `
+      <a href="?presentation=${escapeHtml(entry.path)}" class="deck-gallery-card" data-example-id="${escapeHtml(entry.id)}">
+        <span class="deck-gallery-card-title">${escapeHtml(entry.title)}</span>
+        <span class="deck-gallery-card-description">${escapeHtml(entry.description)}</span>
+        <span class="deck-gallery-card-tags">
+          ${entry.tags.map((tag) => `<span class="deck-gallery-tag">${escapeHtml(tag)}</span>`).join("")}
+        </span>
+      </a>
+    `,
+  ).join("");
+}
+
 function renderLocalDeckLauncher(errorMessage = "") {
   presentationSourceKind = "launcher";
+  presentationPath = null;
+  canonicalPresentationData = null;
+  importedAssetContext = null;
+  latestUnresolvedAssets = [];
+  publishPresentationSource();
+  renderUnresolvedAssetsBanner([]);
   slideOverviewInstance?.destroy?.();
   slideOverviewInstance = null;
   window.__presentationOverview = null;
@@ -260,22 +412,50 @@ function renderLocalDeckLauncher(errorMessage = "") {
   if (slidesContainer) {
     slidesContainer.innerHTML = "";
   }
-  document.getElementById("loading").style.display = "flex";
+  const loading = document.getElementById("loading");
+  loading.classList.add("launcher-active");
+  loading.style.display = "flex";
   const { activeTab, pastedText } = launcherPreservedState;
   const tabActive = (key) => (activeTab === key ? " active" : "");
   const ariaSelected = (key) => (activeTab === key ? "true" : "false");
   const panelHidden = (key) => (activeTab === key ? "" : " hidden");
-  document.getElementById("loading").innerHTML = `
+  const quickGalleryHidden = activeTab === "examples" ? " hidden" : "";
+  const galleryCardsHtml = renderExampleGalleryCards();
+
+  loading.innerHTML = `
     <div class="deck-launcher">
       <div class="deck-launcher-card">
         <p class="deck-launcher-kicker">Presentation Viewer</p>
-        <h1>Open or paste a presentation</h1>
+        <h1>Open a presentation</h1>
+        <div
+          id="deck-drop-zone"
+          class="deck-drop-zone"
+          role="region"
+          aria-label="Drop a presentation package, JSON file, or folder"
+          tabindex="0"
+        >
+          <p class="deck-drop-zone-title">Drop a <code>.apb</code> / <code>.zip</code> package, <code>.json</code> deck, or folder here</p>
+          <p class="deck-drop-zone-subtitle">Or click here to browse for a package or JSON file</p>
+        </div>
         <div class="deck-launcher-tabs" role="tablist" aria-label="Presentation source">
+          <button type="button" class="deck-launcher-tab${tabActive("package")}" data-tab="package" role="tab" id="tab-package" aria-controls="panel-package" aria-selected="${ariaSelected("package")}">Package / File</button>
           <button type="button" class="deck-launcher-tab${tabActive("folder")}" data-tab="folder" role="tab" id="tab-folder" aria-controls="panel-folder" aria-selected="${ariaSelected("folder")}">Folder</button>
-          <button type="button" class="deck-launcher-tab${tabActive("file")}" data-tab="file" role="tab" id="tab-file" aria-controls="panel-file" aria-selected="${ariaSelected("file")}">JSON File</button>
           <button type="button" class="deck-launcher-tab${tabActive("paste")}" data-tab="paste" role="tab" id="tab-paste" aria-controls="panel-paste" aria-selected="${ariaSelected("paste")}">Paste JSON</button>
+          <button type="button" class="deck-launcher-tab${tabActive("examples")}" data-tab="examples" role="tab" id="tab-examples" aria-controls="panel-examples" aria-selected="${ariaSelected("examples")}">Examples</button>
         </div>
         ${errorMessage ? `<p class="deck-launcher-error" role="alert">${escapeHtml(errorMessage)}</p>` : ""}
+        <div class="deck-launcher-panel${tabActive("package")}" data-panel="package" role="tabpanel" id="panel-package" aria-labelledby="tab-package" tabindex="0"${panelHidden("package")}>
+          <p class="deck-launcher-copy">
+            Open a bundled <code>.apb</code> or <code>.zip</code> deck package (with all local assets embedded), or a single <code>.json</code> presentation file.
+          </p>
+          <div class="deck-launcher-actions">
+            <button type="button" id="upload-package-btn">Open Package or JSON</button>
+          </div>
+          <p class="deck-launcher-hint">
+            Bundle a deck and its images locally with <code>apb pack deck.json</code>. Packages up to ${Math.round(MAX_ARCHIVE_BYTES / (1024 * 1024))} MB decompressed are supported.
+          </p>
+          <input id="deck-package-input" type="file" accept=".apb,.zip,.json,application/zip,application/json" hidden>
+        </div>
         <div class="deck-launcher-panel${tabActive("folder")}" data-panel="folder" role="tabpanel" id="panel-folder" aria-labelledby="tab-folder" tabindex="0"${panelHidden("folder")}>
           <p class="deck-launcher-copy">
             Choose the folder that contains your JSON deck and any relative assets. The browser will import the deck,
@@ -283,22 +463,11 @@ function renderLocalDeckLauncher(errorMessage = "") {
           </p>
           <div class="deck-launcher-actions">
             <button type="button" id="open-local-deck-btn">Choose Deck Folder</button>
-            <a href="?presentation=./examples/hello-world.json" class="deck-launcher-link">Open hello-world example</a>
           </div>
           <p class="deck-launcher-hint">
             Relative <code>image.src</code> and <code>slide.background</code> paths are resolved against the selected JSON file inside that folder.
           </p>
           <input id="local-deck-folder-input" type="file" webkitdirectory directory multiple hidden>
-          <div id="local-deck-selection"></div>
-        </div>
-        <div class="deck-launcher-panel${tabActive("file")}" data-panel="file" role="tabpanel" id="panel-file" aria-labelledby="tab-file" tabindex="0"${panelHidden("file")}>
-          <p class="deck-launcher-copy">
-            Upload a single <code>.json</code> presentation file. Images with relative paths will not load; use absolute URLs in your JSON for hosted viewing.
-          </p>
-          <div class="deck-launcher-actions">
-            <button type="button" id="upload-json-btn">Upload JSON File</button>
-          </div>
-          <input id="json-file-input" type="file" accept=".json,application/json" hidden>
         </div>
         <div class="deck-launcher-panel${tabActive("paste")}" data-panel="paste" role="tabpanel" id="panel-paste" aria-labelledby="tab-paste" tabindex="0"${panelHidden("paste")}>
           <p class="deck-launcher-copy">
@@ -309,10 +478,28 @@ function renderLocalDeckLauncher(errorMessage = "") {
             <button type="button" id="render-pasted-json-btn">Present</button>
           </div>
         </div>
+        <div class="deck-launcher-panel${tabActive("examples")}" data-panel="examples" role="tabpanel" id="panel-examples" aria-labelledby="tab-examples" tabindex="0"${panelHidden("examples")}>
+          <p class="deck-launcher-copy">
+            Launch any curated example deck bundled with this viewer.
+          </p>
+          <div class="deck-gallery-grid">
+            ${galleryCardsHtml}
+          </div>
+        </div>
+        <div id="local-deck-selection"></div>
+        <section id="deck-gallery-quick" class="deck-gallery-quick" aria-labelledby="deck-gallery-quick-title"${quickGalleryHidden}>
+          <div class="deck-gallery-quick-header">
+            <h2 id="deck-gallery-quick-title">Example Decks</h2>
+          </div>
+          <div class="deck-gallery-grid deck-gallery-grid-compact">
+            ${galleryCardsHtml}
+          </div>
+        </section>
       </div>
     </div>
   `;
 
+  const quickGallery = document.getElementById("deck-gallery-quick");
   const tabs = Array.from(document.querySelectorAll(".deck-launcher-tab"));
   const panels = Array.from(document.querySelectorAll(".deck-launcher-panel"));
   const activateTab = (tab) => {
@@ -333,6 +520,13 @@ function renderLocalDeckLauncher(errorMessage = "") {
     panel?.classList.add("active");
     panel?.removeAttribute("hidden");
     launcherPreservedState.activeTab = tab.dataset.tab;
+    if (quickGallery) {
+      if (tab.dataset.tab === "examples") {
+        quickGallery.setAttribute("hidden", "");
+      } else {
+        quickGallery.removeAttribute("hidden");
+      }
+    }
   };
   tabs.forEach((tab, idx) => {
     tab.addEventListener("click", () => activateTab(tab));
@@ -343,6 +537,62 @@ function renderLocalDeckLauncher(errorMessage = "") {
       else if (e.key === "Home") activateTab(tabs[0]);
       else if (e.key === "End") activateTab(tabs[tabs.length - 1]);
     });
+  });
+
+  const dropZone = document.getElementById("deck-drop-zone");
+  const packageInput = document.getElementById("deck-package-input");
+  let dragDepth = 0;
+
+  dropZone?.addEventListener("click", () => {
+    packageInput?.click();
+  });
+
+  dropZone?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      packageInput?.click();
+    }
+  });
+
+  dropZone?.addEventListener("dragenter", (event) => {
+    event.preventDefault();
+    dragDepth += 1;
+    dropZone.classList.add("is-dragover");
+  });
+
+  dropZone?.addEventListener("dragover", (event) => {
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "copy";
+    }
+    dropZone.classList.add("is-dragover");
+  });
+
+  dropZone?.addEventListener("dragleave", (event) => {
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) {
+      dropZone.classList.remove("is-dragover");
+    }
+  });
+
+  dropZone?.addEventListener("drop", (event) => {
+    event.preventDefault();
+    dragDepth = 0;
+    dropZone.classList.remove("is-dragover");
+
+    // Capture DataTransfer entries synchronously before any await.
+    const items = Array.from(event.dataTransfer?.items || []);
+    const entries = items
+      .map((item) =>
+        typeof item.webkitGetAsEntry === "function"
+          ? item.webkitGetAsEntry()
+          : null,
+      )
+      .filter(Boolean);
+    const fallbackFiles = Array.from(event.dataTransfer?.files || []);
+
+    void handleDroppedDataTransfer(entries, fallbackFiles);
   });
 
   const pasteTextarea = document.getElementById("json-paste-input");
@@ -384,48 +634,21 @@ function renderLocalDeckLauncher(errorMessage = "") {
       await handleLocalDeckFiles(files);
     });
 
-  document.getElementById("upload-json-btn")?.addEventListener("click", () => {
-    document.getElementById("json-file-input")?.click();
-  });
-
   document
-    .getElementById("json-file-input")
-    ?.addEventListener("change", async (event) => {
-      const file = event.target.files?.[0];
-      event.target.value = "";
-      if (!file) return;
-
-      if (file.size > MAX_UPLOAD_BYTES) {
-        renderLocalDeckLauncher(
-          `File too large: ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_UPLOAD_BYTES / 1024 / 1024} MB).`,
-        );
-        return;
-      }
-      if (
-        !/\.json$/i.test(file.name) &&
-        file.type &&
-        !/json/i.test(file.type)
-      ) {
-        renderLocalDeckLauncher(`Expected a .json file; got "${file.name}".`);
-        return;
-      }
-
-      let text;
-      try {
-        text = await file.text();
-      } catch (error) {
-        console.error("File read failed:", error);
-        renderLocalDeckLauncher(
-          `Could not read ${file.name}: ${error.message}`,
-        );
-        return;
-      }
-      await presentFromJsonText(
-        text,
-        `upload:${file.name}`,
-        `Invalid JSON in ${file.name}`,
-      );
+    .getElementById("upload-package-btn")
+    ?.addEventListener("click", () => {
+      packageInput?.click();
     });
+
+  packageInput?.addEventListener("change", async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file) {
+      return;
+    }
+
+    await handleSingleUploadedFile(file);
+  });
 
   document
     .getElementById("render-pasted-json-btn")
@@ -437,6 +660,198 @@ function renderLocalDeckLauncher(errorMessage = "") {
       }
       await presentFromJsonText(text, "paste:inline", "Invalid JSON");
     });
+}
+
+function isArchiveFile(file) {
+  if (!file) {
+    return false;
+  }
+
+  if (/\.(apb|zip)$/i.test(file.name || "")) {
+    return true;
+  }
+
+  return (
+    file.type === "application/zip" ||
+    file.type === "application/x-zip-compressed"
+  );
+}
+
+function isJsonFile(file) {
+  if (!file) {
+    return false;
+  }
+
+  if (/\.json$/i.test(file.name || "")) {
+    return true;
+  }
+
+  return Boolean(file.type && /json/i.test(file.type));
+}
+
+async function handleSingleUploadedFile(file) {
+  if (isArchiveFile(file)) {
+    await handleArchiveFile(file);
+    return;
+  }
+
+  if (isJsonFile(file)) {
+    await handleJsonFile(file);
+    return;
+  }
+
+  renderLocalDeckLauncher(
+    `Expected a .apb, .zip, or .json file; got "${file.name}".`,
+  );
+}
+
+async function handleArchiveFile(file) {
+  if (file.size > MAX_ARCHIVE_BYTES) {
+    renderLocalDeckLauncher(
+      `Archive too large: ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_ARCHIVE_BYTES / 1024 / 1024} MB).`,
+    );
+    return;
+  }
+
+  let parsed;
+  try {
+    parsed = await parseDeckArchive(file, { maxBytes: MAX_ARCHIVE_BYTES });
+  } catch (error) {
+    console.error("Archive parse failed:", error);
+    renderLocalDeckLauncher(
+      `Could not open archive ${file.name}: ${error.message}`,
+    );
+    return;
+  }
+
+  if (parsed.entryJsonPath) {
+    await loadImportedPresentation(parsed.filesByPath, parsed.entryJsonPath);
+    return;
+  }
+
+  if (parsed.jsonFiles.length === 0) {
+    renderLocalDeckLauncher(
+      `No JSON presentation files were found in ${file.name}.`,
+    );
+    return;
+  }
+
+  if (parsed.jsonFiles.length === 1) {
+    await loadImportedPresentation(parsed.filesByPath, parsed.jsonFiles[0]);
+    return;
+  }
+
+  renderLocalDeckSelection(
+    parsed.filesByPath,
+    parsed.jsonFiles,
+    `Choose a JSON deck from ${file.name}`,
+  );
+}
+
+async function handleJsonFile(file) {
+  if (file.size > MAX_UPLOAD_BYTES) {
+    renderLocalDeckLauncher(
+      `File too large: ${(file.size / 1024 / 1024).toFixed(1)} MB (limit is ${MAX_UPLOAD_BYTES / 1024 / 1024} MB).`,
+    );
+    return;
+  }
+
+  let text;
+  try {
+    text = await file.text();
+  } catch (error) {
+    console.error("File read failed:", error);
+    renderLocalDeckLauncher(`Could not read ${file.name}: ${error.message}`);
+    return;
+  }
+
+  await presentFromJsonText(
+    text,
+    `upload:${file.name}`,
+    `Invalid JSON in ${file.name}`,
+  );
+}
+
+async function handleDroppedDataTransfer(entries, fallbackFiles) {
+  try {
+    if (entries.length > 0) {
+      const hasDirectory = entries.some((entry) => entry.isDirectory);
+      if (!hasDirectory && entries.length === 1 && entries[0].isFile) {
+        const file = await readEntryFile(entries[0]);
+        await handleSingleUploadedFile(file);
+        return;
+      }
+
+      const collectedFiles = [];
+      for (const entry of entries) {
+        collectedFiles.push(...(await collectDroppedEntryFiles(entry)));
+      }
+
+      if (collectedFiles.length === 0) {
+        renderLocalDeckLauncher("No files were found in the dropped item.");
+        return;
+      }
+
+      await handleLocalDeckFiles(collectedFiles);
+      return;
+    }
+
+    if (fallbackFiles.length === 0) {
+      return;
+    }
+
+    if (fallbackFiles.length === 1) {
+      await handleSingleUploadedFile(fallbackFiles[0]);
+      return;
+    }
+
+    await handleLocalDeckFiles(fallbackFiles);
+  } catch (error) {
+    console.error("Drop import failed:", error);
+    renderLocalDeckLauncher(`Could not import dropped item: ${error.message}`);
+  }
+}
+
+function readEntryFile(fileEntry) {
+  return new Promise((resolve, reject) => {
+    fileEntry.file(resolve, reject);
+  });
+}
+
+function readDirectoryEntriesBatch(directoryReader) {
+  return new Promise((resolve, reject) => {
+    directoryReader.readEntries(resolve, reject);
+  });
+}
+
+async function collectDroppedEntryFiles(entry, pathPrefix = "") {
+  const relativePath = pathPrefix ? `${pathPrefix}/${entry.name}` : entry.name;
+
+  if (entry.isFile) {
+    const file = await readEntryFile(entry);
+    return [{ file, relativePath }];
+  }
+
+  if (entry.isDirectory) {
+    const reader = entry.createReader();
+    const childEntries = [];
+
+    while (true) {
+      const batch = await readDirectoryEntriesBatch(reader);
+      if (!batch || batch.length === 0) {
+        break;
+      }
+      childEntries.push(...batch);
+    }
+
+    const files = [];
+    for (const child of childEntries) {
+      files.push(...(await collectDroppedEntryFiles(child, relativePath)));
+    }
+    return files;
+  }
+
+  return [];
 }
 
 async function presentFromJsonText(text, sourcePath, parseErrorPrefix) {
@@ -459,11 +874,16 @@ async function presentFromJsonText(text, sourcePath, parseErrorPrefix) {
     );
     return;
   }
+  canonicalPresentationData = structuredClone(data);
+  importedAssetContext = null;
+  latestUnresolvedAssets = [];
   presentationPath = sourcePath;
   presentationSourceKind = "paste";
   await loadAndRenderPresentation(data, {
     presentationPath: sourcePath,
     sourceKind: "paste",
+    canonicalPresentationData,
+    importedAssetContext: null,
   });
 }
 
@@ -480,6 +900,14 @@ async function handleLocalDeckFiles(files) {
     return;
   }
 
+  renderLocalDeckSelection(
+    filesByPath,
+    jsonFiles,
+    "Choose a JSON deck from the selected folder",
+  );
+}
+
+function renderLocalDeckSelection(filesByPath, jsonFiles, labelText) {
   const selection = document.getElementById("local-deck-selection");
   if (!selection) {
     return;
@@ -487,7 +915,7 @@ async function handleLocalDeckFiles(files) {
 
   selection.innerHTML = `
     <div class="deck-launcher-select">
-      <label for="local-deck-json-select">Choose a JSON deck from the selected folder</label>
+      <label for="local-deck-json-select">${escapeHtml(labelText)}</label>
       <select id="local-deck-json-select">
         ${jsonFiles.map((path) => `<option value="${escapeHtml(path)}">${escapeHtml(path)}</option>`).join("")}
       </select>
@@ -522,6 +950,7 @@ async function loadImportedPresentation(filesByPath, jsonRelativePath) {
     revokeLocalDeckObjectUrls();
     const fileContent = await jsonFile.text();
     const presentationData = JSON.parse(fileContent);
+    const canonicalCopy = structuredClone(presentationData);
     const rewrittenPresentation = rewriteImportedPresentationAssetPaths(
       presentationData,
       {
@@ -532,6 +961,9 @@ async function loadImportedPresentation(filesByPath, jsonRelativePath) {
     );
 
     localDeckObjectUrls = rewrittenPresentation.objectUrls;
+    canonicalPresentationData = canonicalCopy;
+    importedAssetContext = { filesByPath, jsonRelativePath };
+    latestUnresolvedAssets = rewrittenPresentation.unresolvedAssets;
     presentationPath = `local:${jsonRelativePath}`;
     presentationSourceKind = "local";
 
@@ -545,11 +977,48 @@ async function loadImportedPresentation(filesByPath, jsonRelativePath) {
     await loadAndRenderPresentation(rewrittenPresentation.presentationData, {
       presentationPath,
       sourceKind: "local",
+      canonicalPresentationData: canonicalCopy,
+      importedAssetContext,
     });
   } catch (error) {
+    canonicalPresentationData = null;
+    importedAssetContext = null;
+    latestUnresolvedAssets = [];
     revokeLocalDeckObjectUrls();
     renderLocalDeckLauncher(error.message);
   }
+}
+
+function renderUnresolvedAssetsBanner(unresolvedAssets) {
+  const existing = document.getElementById("unresolved-assets-banner");
+  existing?.remove();
+
+  if (!Array.isArray(unresolvedAssets) || unresolvedAssets.length === 0) {
+    return;
+  }
+
+  const previewLimit = 3;
+  const missingPaths = unresolvedAssets.map((item) => item.assetPath);
+  const shown = missingPaths.slice(0, previewLimit).join(", ");
+  const remaining = missingPaths.length - previewLimit;
+  const suffix = remaining > 0 ? ` and ${remaining} more` : "";
+  const label =
+    missingPaths.length === 1 ? "Missing local asset" : "Missing local assets";
+
+  const banner = document.createElement("div");
+  banner.id = "unresolved-assets-banner";
+  banner.className = "unresolved-assets-banner";
+  banner.setAttribute("role", "status");
+  banner.innerHTML = `
+    <span><strong>${label}:</strong> ${escapeHtml(shown)}${escapeHtml(suffix)}</span>
+    <button type="button" class="unresolved-assets-dismiss" aria-label="Dismiss missing assets warning">Dismiss</button>
+  `;
+  banner
+    .querySelector(".unresolved-assets-dismiss")
+    ?.addEventListener("click", () => {
+      banner.remove();
+    });
+  document.body.appendChild(banner);
 }
 
 async function collectLocalDeckFiles(directoryHandle, pathPrefix = "") {
@@ -1228,6 +1697,10 @@ function createSettingsControls(auditControls) {
         <button type="button" data-settings-action="audience">Open Audience Screen</button>
         <button type="button" data-settings-action="shortcuts">Keyboard Shortcuts</button>
       </div>
+      <div class="settings-section">
+        <p class="settings-section-title">Deck</p>
+        <button type="button" data-settings-action="open-another-deck">Open Another Deck</button>
+      </div>
     </div>
   `;
   document.body.appendChild(panel);
@@ -1283,6 +1756,14 @@ function createSettingsControls(auditControls) {
     .addEventListener("click", () => {
       closeSettings();
       document.getElementById("shortcuts-btn")?.click();
+    });
+
+  panel
+    .querySelector('[data-settings-action="open-another-deck"]')
+    .addEventListener("click", () => {
+      closeSettings();
+      revokeLocalDeckObjectUrls();
+      window.location.assign("./");
     });
 
   document.addEventListener("click", (event) => {
