@@ -43,18 +43,6 @@ const LAYOUT_ALLOWED_AREAS = {
   blank: ['header', 'content', 'footer'],
 };
 
-const NON_EDITABLE_INPUT_TYPES = new Set([
-  'button',
-  'checkbox',
-  'file',
-  'hidden',
-  'image',
-  'radio',
-  'range',
-  'reset',
-  'submit',
-]);
-
 const RAW_JSON_DEBOUNCE_MS = 250;
 const INSPECTOR_INPUT_DEBOUNCE_MS = 140;
 
@@ -76,31 +64,85 @@ function escapeHtml(text) {
   );
 }
 
-function isEditableControl(target) {
-  if (!target || typeof target !== 'object') {
-    return false;
+function formatCsvCell(value) {
+  const str = value === null || value === undefined ? '' : String(value);
+  if (/[",\r\n]/.test(str) || /^\s|\s$/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+function formatCsvRow(cells) {
+  return (Array.isArray(cells) ? cells : []).map(formatCsvCell).join(', ');
+}
+
+function parseCsvRows(text) {
+  if (typeof text !== 'string' || text.length === 0) {
+    return [];
   }
 
-  const element = target.nodeType === 1 ? target : target.parentElement || null;
-  if (!element) {
-    return false;
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  let wasQuoted = false;
+
+  const pushCell = () => {
+    row.push(wasQuoted ? cell : cell.trim());
+    cell = '';
+    wasQuoted = false;
+  };
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          cell += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+
+    if (ch === '"' && cell.trim() === '' && !wasQuoted) {
+      cell = '';
+      inQuotes = true;
+      wasQuoted = true;
+      continue;
+    }
+
+    if (ch === ',') {
+      pushCell();
+      continue;
+    }
+
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') {
+        i += 1;
+      }
+      pushCell();
+      if (!(row.length === 1 && row[0] === '')) {
+        rows.push(row);
+      }
+      row = [];
+      continue;
+    }
+
+    cell += ch;
   }
 
-  if (element.isContentEditable) {
-    return true;
+  pushCell();
+  if (!(row.length === 1 && row[0] === '')) {
+    rows.push(row);
   }
 
-  const formControl = element.closest?.('input, textarea, select');
-  if (!formControl) {
-    return false;
-  }
-
-  if (formControl.tagName?.toLowerCase() === 'input') {
-    const type = (formControl.getAttribute('type') || 'text').toLowerCase();
-    return !NON_EDITABLE_INPUT_TYPES.has(type);
-  }
-
-  return true;
+  return rows;
 }
 
 function normalizeHexForColorInput(value) {
@@ -321,6 +363,8 @@ export function createCompanionEditor({
   );
   let latestAudit = getAuditSummary?.() || null;
   let rawJsonTimer = null;
+  let pendingRawSlideIndex = null;
+  let pendingRawScope = null;
   let inspectorInputTimer = null;
   let pendingInspectorFlush = null;
   let pendingInspectorKey = null;
@@ -328,6 +372,7 @@ export function createCompanionEditor({
   let suppressRawJsonSync = false;
   let pendingTargetSlideIndex = null;
   let rawDraftValidation = null;
+  let lastAppliedDeckJson = JSON.stringify(store.getState().canonicalDeck);
   let lastSelectedNewSlideLayout = 'single-column';
   let lastSelectedNewElementType = 'text';
 
@@ -337,13 +382,15 @@ export function createCompanionEditor({
     return Math.min(Math.max(num, 0), slideCount - 1);
   }
 
-  function showNotice(message) {
+  function showNotice(message, severity = 'error') {
     if (!message) {
       noticeEl.textContent = '';
+      noticeEl.classList.remove('is-warning');
       noticeEl.hidden = true;
       return;
     }
     noticeEl.textContent = message;
+    noticeEl.classList.toggle('is-warning', severity === 'warning');
     noticeEl.hidden = false;
   }
 
@@ -364,7 +411,14 @@ export function createCompanionEditor({
     if (rawJsonTimer !== null) {
       window.clearTimeout(rawJsonTimer);
       rawJsonTimer = null;
-      validateAndApplyRawJson();
+      const targetSlide = pendingRawSlideIndex ?? currentSlideIndex;
+      const targetScope = pendingRawScope ?? rawScope;
+      pendingRawSlideIndex = null;
+      pendingRawScope = null;
+      validateAndApplyRawJson({
+        slideIndex: targetSlide,
+        scope: targetScope,
+      });
     }
   }
 
@@ -606,7 +660,7 @@ export function createCompanionEditor({
   function renderAreaSelectHtml(element, slideLayout, elementIndex) {
     const allowedAreas =
       LAYOUT_ALLOWED_AREAS[slideLayout] || LAYOUT_ALLOWED_AREAS['single-column'];
-    const currentArea = element.position?.area || allowedAreas[0];
+    const currentArea = element.position?.area || 'content';
     const hasLegacyArea = !allowedAreas.includes(currentArea);
 
     return `
@@ -754,9 +808,9 @@ export function createCompanionEditor({
       }
 
       case 'table': {
-        const headersText = (element.headers || []).join(', ');
+        const headersText = formatCsvRow(element.headers || []);
         const rowsText = (element.rows || [])
-          .map((row) => (Array.isArray(row) ? row.join(', ') : ''))
+          .map((row) => formatCsvRow(row))
           .join('\n');
         return `
           <label class="editor-field">
@@ -764,11 +818,11 @@ export function createCompanionEditor({
             <input type="text" class="editor-input" data-element-index="${idx}" data-element-field="caption" value="${escapeHtml(element.caption || '')}" placeholder="Optional table caption">
           </label>
           <label class="editor-field">
-            <span class="editor-label">Headers (comma-separated)</span>
+            <span class="editor-label">Headers (CSV — quote cells containing commas)</span>
             <input type="text" class="editor-input" data-element-index="${idx}" data-element-field="headers" value="${escapeHtml(headersText)}">
           </label>
           <label class="editor-field">
-            <span class="editor-label">Rows (one row per line, comma-separated)</span>
+            <span class="editor-label">Rows (one CSV row per line)</span>
             <textarea class="editor-textarea editor-mono" data-element-index="${idx}" data-element-field="rows" rows="4">${escapeHtml(rowsText)}</textarea>
           </label>
         `;
@@ -953,11 +1007,14 @@ export function createCompanionEditor({
     validationPanel.innerHTML = blocks.join('');
   }
 
-  function validateAndApplyRawJson() {
+  function validateAndApplyRawJson({
+    slideIndex = currentSlideIndex,
+    scope = rawScope,
+  } = {}) {
     const rawText = rawTextarea.value;
     let parsedResult;
 
-    if (rawScope === 'deck') {
+    if (scope === 'deck') {
       parsedResult = parseAndValidateDeckJson(rawText);
     } else {
       let parsedSlide;
@@ -973,7 +1030,7 @@ export function createCompanionEditor({
 
       if (!parsedResult) {
         const candidateDeck = store.getState().canonicalDeck;
-        const idx = clampSlideIndex(currentSlideIndex, candidateDeck);
+        const idx = clampSlideIndex(slideIndex, candidateDeck);
         candidateDeck.presentation.slides[idx] = parsedSlide;
         parsedResult = parseAndValidateDeckJson(JSON.stringify(candidateDeck));
       }
@@ -986,7 +1043,7 @@ export function createCompanionEditor({
       };
       renderValidationPanel(parsedResult.validation, parsedResult.parseError);
       renderHeaderStatus();
-      return;
+      return false;
     }
 
     rawDraftValidation = null;
@@ -1004,8 +1061,11 @@ export function createCompanionEditor({
           replaceResult.validation,
           replaceResult.parseError,
         );
+        renderHeaderStatus();
+        return false;
       }
       renderHeaderStatus();
+      return true;
     } finally {
       suppressRawJsonSync = false;
     }
@@ -1022,6 +1082,7 @@ export function createCompanionEditor({
 
   function setActiveTab(nextTab) {
     flushPendingInspectorEdit();
+    flushPendingRawJson();
     activeTab = nextTab === 'raw' ? 'raw' : 'inspector';
     tabButtons.forEach((btn) => {
       const isSelected = btn.dataset.editorTab === activeTab;
@@ -1040,10 +1101,7 @@ export function createCompanionEditor({
   }
 
   function setRawScope(nextScope) {
-    if (rawJsonTimer !== null) {
-      window.clearTimeout(rawJsonTimer);
-      rawJsonTimer = null;
-    }
+    flushPendingRawJson();
     rawScope = nextScope === 'deck' ? 'deck' : 'slide';
     scopeButtons.forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.rawScope === rawScope);
@@ -1054,6 +1112,15 @@ export function createCompanionEditor({
 
   // Subscribe to store updates
   const unsubscribeStore = store.subscribe((state) => {
+    const nextDeckJson = JSON.stringify(state.canonicalDeck);
+    const deckChanged = nextDeckJson !== lastAppliedDeckJson;
+    if (!deckChanged) {
+      pendingTargetSlideIndex = null;
+      renderHeaderStatus();
+      return;
+    }
+    lastAppliedDeckJson = nextDeckJson;
+
     currentSlideIndex = clampSlideIndex(
       pendingTargetSlideIndex ?? currentSlideIndex,
       state.canonicalDeck,
@@ -1071,8 +1138,12 @@ export function createCompanionEditor({
       syncRawJsonFromStore();
     }
 
-    void onApplyDeck?.(state.canonicalDeck, {
-      targetSlideIndex: targetForHotReload,
+    Promise.resolve(
+      onApplyDeck?.(state.canonicalDeck, {
+        targetSlideIndex: targetForHotReload,
+      }),
+    ).catch((error) => {
+      showNotice(`Preview update failed: ${error?.message || error}`);
     });
   });
 
@@ -1081,12 +1152,14 @@ export function createCompanionEditor({
 
   undoBtn.addEventListener('click', () => {
     flushPendingInspectorEdit();
+    flushPendingRawJson();
     rawDraftValidation = null;
     store.undo();
   });
 
   redoBtn.addEventListener('click', () => {
     flushPendingInspectorEdit();
+    flushPendingRawJson();
     rawDraftValidation = null;
     store.redo();
   });
@@ -1094,6 +1167,10 @@ export function createCompanionEditor({
   downloadJsonBtn.addEventListener('click', () => {
     flushPendingInspectorEdit();
     flushPendingRawJson();
+    if (activeTab === 'raw' && rawDraftValidation) {
+      showNotice('Fix Raw JSON errors before downloading .json.');
+      return;
+    }
     try {
       const jsonText = store.exportJsonString();
       const title = store.getState().canonicalDeck?.presentation?.metadata?.title;
@@ -1112,16 +1189,42 @@ export function createCompanionEditor({
   downloadApbBtn.addEventListener('click', async () => {
     flushPendingInspectorEdit();
     flushPendingRawJson();
+    if (activeTab === 'raw' && rawDraftValidation) {
+      showNotice('Fix Raw JSON errors before downloading .apb.');
+      return;
+    }
     downloadApbBtn.disabled = true;
     try {
       const result = await store.exportArchiveBuffer();
+      const missingAssets = Array.isArray(result?.missingAssets)
+        ? result.missingAssets
+        : [];
       const bytes = result?.buffer ?? result;
       const title = store.getState().canonicalDeck?.presentation?.metadata?.title;
       const filename = `${slugifyFilename(title)}.apb`;
       const blob = new Blob([bytes], { type: 'application/zip' });
       triggerBlobDownload(blob, filename);
-      store.markSaved();
-      showNotice('');
+      if (missingAssets.length > 0) {
+        const names = missingAssets
+          .map((item) =>
+            typeof item === 'string'
+              ? item
+              : item?.assetPath || item?.resolvedPath || 'unknown',
+          )
+          .slice(0, 5)
+          .join(', ');
+        const extra =
+          missingAssets.length > 5
+            ? ` (+${missingAssets.length - 5} more)`
+            : '';
+        showNotice(
+          `Archive downloaded with ${missingAssets.length} missing asset${missingAssets.length === 1 ? '' : 's'}: ${names}${extra}. Deck not marked saved.`,
+          'warning',
+        );
+      } else {
+        store.markSaved();
+        showNotice('');
+      }
     } catch (error) {
       showNotice(`Archive export failed: ${error.message}`);
     } finally {
@@ -1141,6 +1244,8 @@ export function createCompanionEditor({
     if (rawJsonTimer !== null) {
       window.clearTimeout(rawJsonTimer);
       rawJsonTimer = null;
+      pendingRawSlideIndex = null;
+      pendingRawScope = null;
     }
     try {
       const parsed = JSON.parse(rawTextarea.value);
@@ -1157,9 +1262,18 @@ export function createCompanionEditor({
     if (rawJsonTimer !== null) {
       window.clearTimeout(rawJsonTimer);
     }
+    pendingRawSlideIndex = currentSlideIndex;
+    pendingRawScope = rawScope;
     rawJsonTimer = window.setTimeout(() => {
       rawJsonTimer = null;
-      validateAndApplyRawJson();
+      const targetSlide = pendingRawSlideIndex ?? currentSlideIndex;
+      const targetScope = pendingRawScope ?? rawScope;
+      pendingRawSlideIndex = null;
+      pendingRawScope = null;
+      validateAndApplyRawJson({
+        slideIndex: targetSlide,
+        scope: targetScope,
+      });
     }, RAW_JSON_DEBOUNCE_MS);
   });
 
@@ -1463,10 +1577,8 @@ export function createCompanionEditor({
     }
 
     if (field === 'headers') {
-      const headers = target.value
-        .split(',')
-        .map((cell) => cell.trim())
-        .filter(Boolean);
+      const parsedHeaderRows = parseCsvRows(target.value);
+      const headers = parsedHeaderRows[0] || [];
       scheduleInspectorMutation(`el:${elIdx}:headers`, (d) =>
         updateElement(d, currentSlideIndex, elIdx, { headers }),
       );
@@ -1477,11 +1589,7 @@ export function createCompanionEditor({
     }
 
     if (field === 'rows') {
-      const rows = target.value
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => line.split(',').map((cell) => cell.trim()));
+      const rows = parseCsvRows(target.value);
       scheduleInspectorMutation(`el:${elIdx}:rows`, (d) =>
         updateElement(d, currentSlideIndex, elIdx, { rows }),
       );
@@ -1526,13 +1634,13 @@ export function createCompanionEditor({
     }
   });
 
-  // Prevent keyboard events inside editable drawer fields from reaching Reveal or app shortcuts
+  // Contain all unmodified non-Escape keys inside the drawer so focused buttons/tabs/inputs never leak to Reveal or app shortcuts
   drawer.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       return;
     }
 
-    if (isEditableControl(event.target)) {
+    if (!event.ctrlKey && !event.metaKey && !event.altKey) {
       event.stopPropagation();
     }
   });
@@ -1569,6 +1677,7 @@ export function createCompanionEditor({
     }
 
     flushPendingInspectorEdit();
+    flushPendingRawJson();
     currentSlideIndex = resolved;
     rawDraftValidation = null;
     renderAll();
@@ -1601,6 +1710,7 @@ export function createCompanionEditor({
       return;
     }
     flushPendingInspectorEdit();
+    flushPendingRawJson();
     openState = false;
     drawer.classList.remove('is-open');
     drawer.setAttribute('aria-hidden', 'true');

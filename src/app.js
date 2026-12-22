@@ -1265,6 +1265,7 @@ function mountSlideOverview(reveal, slidesContainer, built, presentationData) {
 }
 
 function destroyCompanionEditor() {
+  hotReloadToken += 1;
   companionEditorInstance?.destroy?.();
   companionEditorInstance = null;
   window.__presentationEditor = null;
@@ -1274,30 +1275,36 @@ function setupCompanionEditor(reveal) {
   destroyCompanionEditor();
   if (!canonicalPresentationData) return;
 
-  const store = createDeckEditorStore(canonicalPresentationData, {
-    assetContext: importedAssetContext,
-  });
-  companionEditorInstance = createCompanionEditor({
-    store,
-    reveal,
-    onApplyDeck: (nextDeck, options) => hotReloadPresentation(nextDeck, options),
-    onOpenChange: (open) => {
-      if (open && presentationModeEnabled) {
-        applyPresentationMode(false, activeAuditControls, { persist: false });
-      }
-      revealInstance?.layout?.();
-      activeScheduleLayoutAudit?.();
-    },
-    getCurrentSlideIndex: () => revealInstance?.getIndices?.()?.h ?? 0,
-    getAuditSummary: () => latestPresentationAudit,
-  });
-  window.__presentationEditor = {
-    open: () => companionEditorInstance.open(),
-    close: () => companionEditorInstance.close(),
-    toggle: () => companionEditorInstance.toggle(),
-    isOpen: () => companionEditorInstance.isOpen(),
-    getStore: () => companionEditorInstance.getStore(),
-  };
+  try {
+    const store = createDeckEditorStore(canonicalPresentationData, {
+      assetContext: importedAssetContext,
+    });
+    companionEditorInstance = createCompanionEditor({
+      store,
+      reveal,
+      onApplyDeck: (nextDeck, options) =>
+        hotReloadPresentation(nextDeck, options),
+      onOpenChange: (open) => {
+        if (open && presentationModeEnabled) {
+          applyPresentationMode(false, activeAuditControls, { persist: false });
+        }
+        revealInstance?.layout?.();
+        activeScheduleLayoutAudit?.();
+      },
+      getCurrentSlideIndex: () => revealInstance?.getIndices?.()?.h ?? 0,
+      getAuditSummary: () => latestPresentationAudit,
+    });
+    window.__presentationEditor = {
+      open: () => companionEditorInstance.open(),
+      close: () => companionEditorInstance.close(),
+      toggle: () => companionEditorInstance.toggle(),
+      isOpen: () => companionEditorInstance.isOpen(),
+      getStore: () => companionEditorInstance.getStore(),
+    };
+  } catch (error) {
+    console.warn("Companion editor initialization skipped:", error);
+    destroyCompanionEditor();
+  }
 }
 
 async function hotReloadPresentation(nextCanonicalDeck, { targetSlideIndex = null } = {}) {
@@ -1358,17 +1365,18 @@ async function hotReloadPresentation(nextCanonicalDeck, { targetSlideIndex = nul
   revealInstance.layout();
   mountSlideOverview(revealInstance, slidesContainer, built, resolved);
 
-  try {
-    await hydrateRenderedImages(slidesContainer);
-    if (token !== hotReloadToken) return;
-    await initializeMermaidIfNeeded(slidesContainer);
-    if (token !== hotReloadToken) return;
-    await renderMathContent(slidesContainer);
-    if (token !== hotReloadToken) return;
-    await highlightCodeIfNeeded(slidesContainer);
-    if (token !== hotReloadToken) return;
-  } catch (error) {
-    console.warn("Hot-reload post-render warning:", error);
+  const hydrationStages = [
+    ["image hydration", () => hydrateRenderedImages(slidesContainer)],
+    ["Mermaid rendering", () => initializeMermaidIfNeeded(slidesContainer)],
+    ["math rendering", () => renderMathContent(slidesContainer)],
+    ["code highlighting", () => highlightCodeIfNeeded(slidesContainer)],
+  ];
+  for (const [label, runStage] of hydrationStages) {
+    try {
+      await runStage();
+    } catch (error) {
+      console.warn(`Hot-reload ${label} warning:`, error);
+    }
     if (token !== hotReloadToken) return;
   }
   activeScheduleLayoutAudit?.();
@@ -1473,6 +1481,20 @@ function bindGlobalEscapeAndOverviewShortcuts() {
           return;
         }
 
+        if (slideOverviewInstance?.isOpen?.()) {
+          slideOverviewInstance.close();
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
+        if (revealInstance?.isPaused?.()) {
+          revealInstance.togglePause(false);
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+
         if (isEditableEventTarget(event.target)) {
           if (document.getElementById("companion-editor-drawer")?.contains(event.target)) {
             document.activeElement?.blur?.();
@@ -1484,13 +1506,6 @@ function bindGlobalEscapeAndOverviewShortcuts() {
 
         if (companionEditorInstance?.isOpen?.()) {
           companionEditorInstance.close();
-          event.preventDefault();
-          event.stopPropagation();
-          return;
-        }
-
-        if (revealInstance?.isPaused?.()) {
-          revealInstance.togglePause(false);
           event.preventDefault();
           event.stopPropagation();
           return;
@@ -1509,7 +1524,10 @@ function bindGlobalEscapeAndOverviewShortcuts() {
         return;
       }
 
-      if (isEditableEventTarget(event.target)) {
+      if (
+        isEditableEventTarget(event.target) ||
+        document.getElementById("companion-editor-drawer")?.contains(event.target)
+      ) {
         return;
       }
 

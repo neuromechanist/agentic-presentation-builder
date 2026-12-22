@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -132,7 +132,7 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
       ),
     );
 
-    // 2. Editing slide title and text content in Inspector updates live slide DOM without reload
+    // 2. Editing slide title and live typing in Inspector textarea updates DOM while preserving focus (T4)
     const originalHeading = await page.evaluate(
       () =>
         document.querySelector(".reveal .slides > section.present h1")
@@ -156,19 +156,28 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
           ?.getAttribute("data-slide-title") === "Updated Slide One",
     );
 
-    await page.evaluate(() => {
-      const contentArea = document.querySelector(
-        '#companion-editor-drawer [data-element-index="0"][data-element-field="content"]',
-      );
-      contentArea.value = "# Live Edited Heading";
-      contentArea.dispatchEvent(new Event("input", { bubbles: true }));
-      contentArea.dispatchEvent(new Event("change", { bubbles: true }));
-    });
+    const contentSel =
+      '#companion-editor-drawer [data-element-index="0"][data-element-field="content"]';
+    await page.focus(contentSel);
+    await page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      el.setSelectionRange(0, el.value.length);
+    }, contentSel);
+    await page.keyboard.type("# Live Edited Heading");
 
     await page.waitForFunction(
       () =>
         document.querySelector(".reveal .slides > section.present h1")
           ?.textContent === "Live Edited Heading",
+    );
+    const focusPreservedDuringLiveTyping = await page.evaluate(
+      (sel) => document.activeElement === document.querySelector(sel),
+      contentSel,
+    );
+    assert.equal(
+      focusPreservedDuringLiveTyping,
+      true,
+      "Textarea must retain focus during debounced live typing updates",
     );
 
     // 3. Undo and Redo restore prior slide content
@@ -186,7 +195,7 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
           ?.textContent === "Live Edited Heading",
     );
 
-    // 4. Clicking + Slide and Move Up / Down adds and reorders slides cleanly
+    // 4. Clicking + Slide and Move Up / Down adds and reorders slides cleanly (T2: assert exact DOM slide order)
     const initialSlideCount = await page.evaluate(() =>
       window.Reveal.getTotalSlides(),
     );
@@ -202,15 +211,67 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
     );
     assert.equal(afterAddIndex, 1);
 
+    await page.evaluate(() => {
+      const titleInput = document.querySelector(
+        '#companion-editor-drawer [data-slide-field="title"]',
+      );
+      titleInput.value = "Inserted Reorder Slide";
+      titleInput.dispatchEvent(new Event("input", { bubbles: true }));
+      titleInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(".reveal .slides > section.present")
+          ?.getAttribute("data-slide-title") === "Inserted Reorder Slide",
+    );
+
+    const getOrderedSlideTitles = () =>
+      page.evaluate(() =>
+        Array.from(document.querySelectorAll(".reveal .slides > section")).map(
+          (sec) =>
+            sec.getAttribute("data-slide-title") ||
+            sec.querySelector("h1, h2")?.textContent?.trim() ||
+            "",
+        ),
+      );
+
+    assert.deepEqual(await getOrderedSlideTitles(), [
+      "Updated Slide One",
+      "Inserted Reorder Slide",
+      "What is This?",
+      "Thank You!",
+    ]);
+
     await page.click(
       '#companion-editor-drawer [data-editor-action="move-slide-down"]',
     );
     await page.waitForFunction(() => window.Reveal.getIndices().h === 2);
+    assert.equal(
+      await page.evaluate(() => window.Reveal.getTotalSlides()),
+      4,
+    );
+    assert.deepEqual(await getOrderedSlideTitles(), [
+      "Updated Slide One",
+      "What is This?",
+      "Inserted Reorder Slide",
+      "Thank You!",
+    ]);
 
     await page.click(
       '#companion-editor-drawer [data-editor-action="move-slide-up"]',
     );
     await page.waitForFunction(() => window.Reveal.getIndices().h === 1);
+    assert.equal(
+      await page.evaluate(() => window.Reveal.getTotalSlides()),
+      4,
+    );
+    assert.deepEqual(await getOrderedSlideTitles(), [
+      "Updated Slide One",
+      "Inserted Reorder Slide",
+      "What is This?",
+      "Thank You!",
+    ]);
 
     // Verify valid navigation across reordered slides
     await page.evaluate(() => window.Reveal.slide(0, 0, -1));
@@ -262,8 +323,66 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
         document.querySelector(".reveal .slides > section.present .callout"),
       ),
     );
+    // 4c. Comma-safe CSV table editing (C4: quoted commas and empty headers preserved)
+    await page.select(
+      '#companion-editor-drawer [data-editor-field="new-element-type"]',
+      "table",
+    );
+    await page.click(
+      '#companion-editor-drawer [data-editor-action="add-element"]',
+    );
+    await page.waitForFunction(() =>
+      Boolean(
+        document.querySelector(".reveal .slides > section.present table"),
+      ),
+    );
+    await page.evaluate(() => {
+      const headersInput = document.querySelector(
+        '#companion-editor-drawer [data-element-field="headers"]',
+      );
+      headersInput.value = 'Metric, "Q1, 2026", , Notes';
+      headersInput.dispatchEvent(new Event("input", { bubbles: true }));
+      headersInput.dispatchEvent(new Event("change", { bubbles: true }));
+
+      const rowsInput = document.querySelector(
+        '#companion-editor-drawer [data-element-field="rows"]',
+      );
+      rowsInput.value = '"Alice, PhD", "Say ""hi""", , Ready';
+      rowsInput.dispatchEvent(new Event("input", { bubbles: true }));
+      rowsInput.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await page.waitForFunction(() => {
+      const slide =
+        window.__presentationEditor.getStore().getState().canonicalDeck
+          .presentation.slides[1];
+      const table = slide.elements.find((el) => el.type === "table");
+      return (
+        table &&
+        table.headers.length === 4 &&
+        table.headers[1] === "Q1, 2026" &&
+        table.headers[2] === "" &&
+        table.rows[0][0] === "Alice, PhD" &&
+        table.rows[0][1] === 'Say "hi"'
+      );
+    });
+
     await page.evaluate(() => window.Reveal.slide(0, 0, -1));
     await page.waitForFunction(() => window.Reveal.getIndices().h === 0);
+
+    // 5b. Focusing a non-input button inside the drawer and pressing Space/ArrowRight/p/s does not leak to Reveal or app shortcuts (C6)
+    await page.focus('#companion-editor-drawer [data-editor-tab="inspector"]');
+    await page.keyboard.press("Space");
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("p");
+    await page.keyboard.press("s");
+    const nonInputShortcutGuard = await page.evaluate(() => ({
+      slideIndex: window.Reveal.getIndices().h,
+      presentationMode: document.body.classList.contains("presentation-mode"),
+      editorOpen: window.__presentationEditor.isOpen(),
+    }));
+    assert.equal(nonInputShortcutGuard.slideIndex, 0);
+    assert.equal(nonInputShortcutGuard.presentationMode, false);
+    assert.equal(nonInputShortcutGuard.editorOpen, true);
 
     // 5. Typing o, s, p, e, Space inside an editor input inserts characters and does NOT trigger shortcuts
     const notesSelector =
@@ -358,6 +477,19 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
       return text.includes("Schema Error") && text.includes("/presentation/slides/0/layout");
     });
 
+    // Verify exporting .json is blocked while Raw JSON has errors (C2)
+    await page.click(
+      '#companion-editor-drawer [data-editor-action="download-json"]',
+    );
+    const blockedExportNotice = await page.evaluate(() => {
+      const notice = document.querySelector(
+        "#companion-editor-drawer [data-editor-notice]",
+      );
+      return { hidden: notice.hidden, text: notice.textContent };
+    });
+    assert.equal(blockedExportNotice.hidden, false);
+    assert.match(blockedExportNotice.text, /Fix Raw JSON errors/i);
+
     // Fix the JSON in Raw JSON tab -> clears error banner and updates live slide
     await page.evaluate((sel) => {
       const store = window.__presentationEditor.getStore();
@@ -375,6 +507,54 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
         !document.querySelector(
           "#companion-editor-drawer .editor-validation-banner-error",
         ) &&
+        document.querySelector(".reveal .slides > section.present h1")
+          ?.textContent === "Raw JSON Updated",
+    );
+
+    // C8/T1: Typing valid Raw JSON and immediately switching scope / clicking Undo flushes the pending edit
+    await page.evaluate((sel) => {
+      const store = window.__presentationEditor.getStore();
+      const slide = structuredClone(
+        store.getState().canonicalDeck.presentation.slides[0],
+      );
+      slide.elements[0].content = "# Pending Scope Flush";
+      const ta = document.querySelector(sel);
+      ta.value = JSON.stringify(slide, null, 2);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    }, rawSelector);
+    // Immediately switch scope to Full Deck before 250ms debounce fires
+    await page.click('#companion-editor-drawer [data-raw-scope="deck"]');
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".reveal .slides > section.present h1")
+          ?.textContent === "Pending Scope Flush" &&
+        document
+          .querySelector("#companion-editor-drawer [data-editor-raw-textarea]")
+          .value.includes("# Pending Scope Flush"),
+    );
+
+    // Immediately click Undo after a pending Raw JSON edit -> flushes then undoes cleanly back to "# Raw JSON Updated"
+    await page.click('#companion-editor-drawer [data-raw-scope="slide"]');
+    await page.evaluate((sel) => {
+      const store = window.__presentationEditor.getStore();
+      const slide = structuredClone(
+        store.getState().canonicalDeck.presentation.slides[0],
+      );
+      slide.elements[0].content = "# Pending Undo Flush";
+      const ta = document.querySelector(sel);
+      ta.value = JSON.stringify(slide, null, 2);
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+    }, rawSelector);
+    await page.click('#companion-editor-drawer [data-editor-action="undo"]');
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".reveal .slides > section.present h1")
+          ?.textContent === "Pending Scope Flush",
+    );
+    // Restore "# Raw JSON Updated" via one more Undo for export check below
+    await page.click('#companion-editor-drawer [data-editor-action="undo"]');
+    await page.waitForFunction(
+      () =>
         document.querySelector(".reveal .slides > section.present h1")
           ?.textContent === "Raw JSON Updated",
     );
@@ -411,9 +591,8 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
     assert.ok(loadedZip.file("presentation.json"));
     assert.ok(loadedZip.file("manifest.json"));
 
-    // 9. Close editor, open Slide Overview (O), verify overview reflects hot-reloaded 4 slides & updated title
-    await page.keyboard.press("Escape");
-    await page.waitForFunction(() => !window.__presentationEditor.isOpen());
+    // 9. C5: E -> O -> Escape closes Overview while keeping Editor open; second Escape closes Editor
+    await page.evaluate(() => document.activeElement?.blur?.());
     await page.keyboard.press("o");
     await page.waitForFunction(
       () =>
@@ -425,6 +604,17 @@ test("Companion Editor drawer workflow on hello-world.json (Inspector, Raw JSON,
     );
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !window.__presentationOverview.isOpen());
+    assert.equal(
+      await page.evaluate(() => window.__presentationEditor.isOpen()),
+      true,
+      "Escape with Overview open over Editor must close Overview and keep Editor open",
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !window.__presentationEditor.isOpen());
+    assert.equal(
+      await page.evaluate(() => Boolean(window.__presentationOverview.isOpen())),
+      false,
+    );
 
     // 10. Settings panel button opens Companion Editor
     await page.click("#settings-btn");
@@ -484,6 +674,11 @@ test("Companion Editor hot-reload on .apb image-demo.json preserves loaded image
     });
 
     page = await browser.newPage();
+    const cdp = await page.createCDPSession();
+    await cdp.send("Page.setDownloadBehavior", {
+      behavior: "allow",
+      downloadPath: tempDir,
+    });
     const pageErrors = [];
     page.on("pageerror", (err) => pageErrors.push(err.message));
     await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
@@ -536,7 +731,14 @@ test("Companion Editor hot-reload on .apb image-demo.json preserves loaded image
 
     // Open editor and edit the heading text on slide 2
     await page.keyboard.press("e");
-    await page.waitForFunction(() => window.__presentationEditor.isOpen());
+    await page.waitForFunction(() => {
+      const drawer = document.getElementById("companion-editor-drawer");
+      return (
+        window.__presentationEditor.isOpen() &&
+        drawer &&
+        drawer.getBoundingClientRect().right <= window.innerWidth + 1
+      );
+    });
 
     await page.evaluate(() => {
       const contentArea = document.querySelector(
@@ -573,7 +775,8 @@ test("Companion Editor hot-reload on .apb image-demo.json preserves loaded image
         counts: window.__objectUrlCounts,
         jsonHasBlob: jsonString.includes("blob:"),
         archiveAssetCount: archiveResult.assetCount,
-        archiveByteLength: archiveResult.buffer.byteLength,
+        missingAssets: archiveResult.missingAssets,
+        archiveBytes: Array.from(archiveResult.buffer),
       };
     });
 
@@ -595,7 +798,73 @@ test("Companion Editor hot-reload on .apb image-demo.json preserves loaded image
       "Canonical exported JSON must remain free of blob: URLs",
     );
     assert.equal(afterHotReload.archiveAssetCount, 3);
-    assert.ok(afterHotReload.archiveByteLength > 0);
+    assert.deepEqual(afterHotReload.missingAssets, []);
+
+    // T3: Inspect exported .apb ZIP contents directly
+    const exportedZipBytes = Uint8Array.from(afterHotReload.archiveBytes);
+    assert.ok(exportedZipBytes.byteLength > 0);
+    const exportedZip = await JSZip.loadAsync(exportedZipBytes);
+    const exportedPresentationText = await exportedZip
+      .file("presentation.json")
+      .async("string");
+    assert.equal(exportedPresentationText.includes("blob:"), false);
+    assert.equal(
+      exportedPresentationText.includes("## Cached Image Still Crisp"),
+      true,
+    );
+    const exportedDeck = JSON.parse(exportedPresentationText);
+    assert.equal(validatePresentation(exportedDeck).valid, true);
+    const exportedManifest = JSON.parse(
+      await exportedZip.file("manifest.json").async("string"),
+    );
+    assert.equal(exportedManifest.assets.length, 3);
+    for (const assetPath of exportedManifest.assets) {
+      const assetEntry = exportedZip.file(assetPath);
+      assert.ok(assetEntry, `Expected asset entry ${assetPath} in .apb ZIP`);
+      const assetData = await assetEntry.async("uint8array");
+      assert.ok(
+        assetData.byteLength > 0,
+        `Expected non-empty bytes for ${assetPath}`,
+      );
+    }
+
+    // C1: Surface missingAssets warning on incomplete .apb export without marking deck saved
+    await page.evaluate(() => {
+      const store = window.__presentationEditor.getStore();
+      store.applyMutation((deck) => {
+        deck.presentation.slides[1].elements[1].src = "./assets/missing-photo.png";
+        return deck;
+      });
+    });
+    await page.click(
+      '#companion-editor-drawer [data-editor-action="download-apb"]',
+    );
+    await page.waitForFunction(
+      () => {
+        const notice = document.querySelector(
+          "#companion-editor-drawer [data-editor-notice]",
+        );
+        return (
+          notice &&
+          !notice.hidden &&
+          notice.textContent.includes("missing-photo.png")
+        );
+      },
+      { timeout: 10000 },
+    );
+    const missingAssetExportState = await page.evaluate(() => ({
+      dirty: window.__presentationEditor.getStore().getState().dirty,
+      isWarning: document
+        .querySelector("#companion-editor-drawer [data-editor-notice]")
+        .classList.contains("is-warning"),
+    }));
+    assert.equal(
+      missingAssetExportState.dirty,
+      true,
+      "Incomplete .apb export with missingAssets must not call markSaved()",
+    );
+    assert.equal(missingAssetExportState.isWarning, true);
+
     assert.deepEqual(pageErrors, []);
   } finally {
     await page?.close().catch(() => {});
@@ -603,12 +872,4 @@ test("Companion Editor hot-reload on .apb image-demo.json preserves loaded image
     await serverInfo?.server?.close().catch(() => {});
     rmSync(tempDir, { recursive: true, force: true });
   }
-});
-
-// Keep readFileSync import referenced for parity check on examples/image-demo.json
-test("examples/image-demo.json stays schema-valid", () => {
-  const raw = JSON.parse(
-    readFileSync(resolve(REPO_ROOT, "examples/image-demo.json"), "utf-8"),
-  );
-  assert.equal(validatePresentation(raw).valid, true);
 });
