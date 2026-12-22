@@ -24,6 +24,8 @@ import {
   toIssueKey,
 } from "./utils/fit-guidance.js";
 import { createSlideOverview } from "./utils/slide-overview.js";
+import { createDeckEditorStore } from "./editor/deck-state.js";
+import { createCompanionEditor } from "./editor/editor-ui.js";
 
 // Get presentation path from URL parameter or fall back to the local deck launcher
 const params = new URLSearchParams(window.location.search);
@@ -47,6 +49,10 @@ let presentationModeEnabled = getInitialPresentationMode();
 let warningsVisible = getInitialWarningsVisibility();
 let revealInstance = null;
 let slideOverviewInstance = null;
+let companionEditorInstance = null;
+let hotReloadToken = 0;
+let activeScheduleLayoutAudit = null;
+let activeAuditControls = null;
 let escapeAndOverviewShortcutsBound = false;
 let presentationSyncChannel = null;
 let presenterSlides = [];
@@ -54,6 +60,7 @@ let latestPresenterState = { indexh: 0, indexv: 0, indexf: -1 };
 let latestPresenterNextState = { indexh: 0, indexv: 0, indexf: -1 };
 let presenterLivePreviewPollId = null;
 let localDeckObjectUrls = [];
+let localDeckObjectUrlCache = new Map();
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const MAX_ARCHIVE_BYTES = DEFAULT_ARCHIVE_MAX_BYTES;
 const MAX_LOCAL_FILES = DEFAULT_ARCHIVE_MAX_FILES;
@@ -68,6 +75,7 @@ window.__presentationValidation = null;
 window.__presentationAudit = null;
 window.__presentationAgentReport = null;
 window.__presentationOverview = null;
+window.__presentationEditor = null;
 window.__presentationSource = buildPresentationSourceSnapshot();
 window.__presentationExport = {
   dimensions: null,
@@ -216,34 +224,22 @@ async function loadAndRenderPresentation(
     await highlightCodeIfNeeded(slidesContainer);
 
     if (isExportMode) {
-      slideOverviewInstance?.destroy?.();
-      slideOverviewInstance = null;
-      window.__presentationOverview = null;
+      destroySlideOverview();
+      destroyCompanionEditor();
       await prepareExportRendering(Reveal, slidesContainer, built);
     } else {
       createShortcutsHelp();
 
       const auditControls = createLayoutAuditControls();
+      activeAuditControls = auditControls;
       createSettingsControls(auditControls);
 
       if (presentationRole !== "audience" && presentationRole !== "presenter") {
-        slideOverviewInstance?.destroy?.();
-        slideOverviewInstance = createSlideOverview({
-          reveal: Reveal,
-          slidesContainer,
-          dimensions: built.dimensions,
-          slidesData: resolvedPresentationData?.presentation?.slides || [],
-        });
-        window.__presentationOverview = {
-          open: () => slideOverviewInstance.open(),
-          close: () => slideOverviewInstance.close(),
-          toggle: () => slideOverviewInstance.toggle(),
-          isOpen: () => slideOverviewInstance.isOpen(),
-        };
+        mountSlideOverview(Reveal, slidesContainer, built, resolvedPresentationData);
+        setupCompanionEditor(Reveal);
       } else {
-        slideOverviewInstance?.destroy?.();
-        slideOverviewInstance = null;
-        window.__presentationOverview = null;
+        destroySlideOverview();
+        destroyCompanionEditor();
       }
 
       bindGlobalEscapeAndOverviewShortcuts();
@@ -259,6 +255,7 @@ async function loadAndRenderPresentation(
         auditControls,
         slidesContainer,
       );
+      activeScheduleLayoutAudit = scheduleLayoutAudit;
 
       bindLayoutAuditEvents(Reveal, scheduleLayoutAudit, slidesContainer);
       setupPresentationSync(Reveal);
@@ -449,9 +446,8 @@ function renderLocalDeckLauncher(errorMessage = "") {
   publishPresentationSource();
   renderUnresolvedAssetsBanner([]);
   bindLauncherWindowDragGuards();
-  slideOverviewInstance?.destroy?.();
-  slideOverviewInstance = null;
-  window.__presentationOverview = null;
+  destroySlideOverview();
+  destroyCompanionEditor();
   document.title = "Open Local Presentation";
   document.body.classList.remove("audience-screen");
   const slidesContainer = getPrimarySlidesContainer();
@@ -1135,13 +1131,12 @@ async function loadImportedPresentation(
     const rewrittenPresentation = rewriteImportedPresentationAssetPaths(
       presentationData,
       {
-        createObjectUrl: (file) => URL.createObjectURL(file),
+        createObjectUrl: getOrCreateCachedObjectUrl,
         filesByPath,
         jsonRelativePath,
       },
     );
 
-    localDeckObjectUrls = rewrittenPresentation.objectUrls;
     canonicalPresentationData = canonicalCopy;
     importedAssetContext = { filesByPath, jsonRelativePath };
     latestUnresolvedAssets = rewrittenPresentation.unresolvedAssets;
@@ -1232,9 +1227,151 @@ async function collectLocalDeckFiles(
   return files;
 }
 
+function getOrCreateCachedObjectUrl(file) {
+  const cached = localDeckObjectUrlCache.get(file);
+  if (cached) return cached;
+  const url = URL.createObjectURL(file);
+  localDeckObjectUrlCache.set(file, url);
+  localDeckObjectUrls.push(url);
+  return url;
+}
+
 function revokeLocalDeckObjectUrls() {
   localDeckObjectUrls.forEach((url) => URL.revokeObjectURL(url));
   localDeckObjectUrls = [];
+  localDeckObjectUrlCache.clear();
+}
+
+function destroySlideOverview() {
+  slideOverviewInstance?.destroy?.();
+  slideOverviewInstance = null;
+  window.__presentationOverview = null;
+}
+
+function mountSlideOverview(reveal, slidesContainer, built, presentationData) {
+  destroySlideOverview();
+  slideOverviewInstance = createSlideOverview({
+    reveal,
+    slidesContainer,
+    dimensions: built.dimensions,
+    slidesData: presentationData?.presentation?.slides || [],
+  });
+  window.__presentationOverview = {
+    open: () => slideOverviewInstance.open(),
+    close: () => slideOverviewInstance.close(),
+    toggle: () => slideOverviewInstance.toggle(),
+    isOpen: () => slideOverviewInstance.isOpen(),
+  };
+}
+
+function destroyCompanionEditor() {
+  companionEditorInstance?.destroy?.();
+  companionEditorInstance = null;
+  window.__presentationEditor = null;
+}
+
+function setupCompanionEditor(reveal) {
+  destroyCompanionEditor();
+  if (!canonicalPresentationData) return;
+
+  const store = createDeckEditorStore(canonicalPresentationData, {
+    assetContext: importedAssetContext,
+  });
+  companionEditorInstance = createCompanionEditor({
+    store,
+    reveal,
+    onApplyDeck: (nextDeck, options) => hotReloadPresentation(nextDeck, options),
+    onOpenChange: (open) => {
+      if (open && presentationModeEnabled) {
+        applyPresentationMode(false, activeAuditControls, { persist: false });
+      }
+      revealInstance?.layout?.();
+      activeScheduleLayoutAudit?.();
+    },
+    getCurrentSlideIndex: () => revealInstance?.getIndices?.()?.h ?? 0,
+    getAuditSummary: () => latestPresentationAudit,
+  });
+  window.__presentationEditor = {
+    open: () => companionEditorInstance.open(),
+    close: () => companionEditorInstance.close(),
+    toggle: () => companionEditorInstance.toggle(),
+    isOpen: () => companionEditorInstance.isOpen(),
+    getStore: () => companionEditorInstance.getStore(),
+  };
+}
+
+async function hotReloadPresentation(nextCanonicalDeck, { targetSlideIndex = null } = {}) {
+  const token = ++hotReloadToken;
+  canonicalPresentationData = structuredClone(nextCanonicalDeck);
+
+  let resolved;
+  if (importedAssetContext) {
+    const rewritten = rewriteImportedPresentationAssetPaths(nextCanonicalDeck, {
+      createObjectUrl: getOrCreateCachedObjectUrl,
+      filesByPath: importedAssetContext.filesByPath,
+      jsonRelativePath: importedAssetContext.jsonRelativePath,
+    });
+    resolved = rewritten.presentationData;
+    latestUnresolvedAssets = rewritten.unresolvedAssets;
+    renderUnresolvedAssetsBanner(latestUnresolvedAssets);
+  } else if (presentationSourceKind === "remote" && presentationPath) {
+    resolved = rewriteRemotePresentationAssetPaths(nextCanonicalDeck, presentationPath);
+  } else {
+    resolved = structuredClone(nextCanonicalDeck);
+  }
+
+  const validation = validatePresentation(canonicalPresentationData);
+  publishPresentationValidation(validation);
+  presentationWarningsBySlide = indexWarningsBySlide(validation.warnings);
+
+  const built = buildPresentation(resolved);
+  presenterSlides = buildPresenterSlides(resolved);
+  document.title = built.metadata.title || "Presentation";
+
+  const styleEl =
+    document.getElementById("apb-theme-style") ||
+    Object.assign(document.head.appendChild(document.createElement("style")), {
+      id: "apb-theme-style",
+    });
+  styleEl.textContent = built.themeCSS;
+
+  const slidesContainer = getPrimarySlidesContainer();
+  if (!slidesContainer || !revealInstance) return;
+  slidesContainer.innerHTML = built.slidesHTML;
+
+  const builtSlideCount = Math.max(1, resolved?.presentation?.slides?.length || 0);
+  const clampedH = Math.min(
+    Math.max(targetSlideIndex ?? revealInstance.getIndices?.()?.h ?? 0, 0),
+    builtSlideCount - 1,
+  );
+  const controls = built.metadata.controls || { slideNumbers: false, progress: true, showNotes: false };
+
+  revealInstance.configure({
+    width: built.dimensions.width,
+    height: built.dimensions.height,
+    progress: controls.progress,
+    slideNumber: controls.slideNumbers ? "c/t" : false,
+    showNotes: false,
+  });
+  revealInstance.sync();
+  revealInstance.slide(clampedH, 0, -1);
+  revealInstance.layout();
+  mountSlideOverview(revealInstance, slidesContainer, built, resolved);
+
+  try {
+    await hydrateRenderedImages(slidesContainer);
+    if (token !== hotReloadToken) return;
+    await initializeMermaidIfNeeded(slidesContainer);
+    if (token !== hotReloadToken) return;
+    await renderMathContent(slidesContainer);
+    if (token !== hotReloadToken) return;
+    await highlightCodeIfNeeded(slidesContainer);
+    if (token !== hotReloadToken) return;
+  } catch (error) {
+    console.warn("Hot-reload post-render warning:", error);
+    if (token !== hotReloadToken) return;
+  }
+  activeScheduleLayoutAudit?.();
 }
 
 /**
@@ -1337,6 +1474,18 @@ function bindGlobalEscapeAndOverviewShortcuts() {
         }
 
         if (isEditableEventTarget(event.target)) {
+          if (document.getElementById("companion-editor-drawer")?.contains(event.target)) {
+            document.activeElement?.blur?.();
+            event.preventDefault();
+            event.stopPropagation();
+          }
+          return;
+        }
+
+        if (companionEditorInstance?.isOpen?.()) {
+          companionEditorInstance.close();
+          event.preventDefault();
+          event.stopPropagation();
           return;
         }
 
@@ -1364,6 +1513,38 @@ function bindGlobalEscapeAndOverviewShortcuts() {
         return;
       }
 
+      const hasBlockingOverlay = () =>
+        Boolean(
+          revealInstance?.isPaused?.() ||
+            document
+              .getElementById("layout-audit-overlay")
+              ?.classList.contains("visible") ||
+            document
+              .getElementById("shortcuts-overlay")
+              ?.classList.contains("visible") ||
+            document
+              .getElementById("settings-panel")
+              ?.classList.contains("visible"),
+        );
+
+      if (event.key.toLowerCase() === "e") {
+        if (
+          isExportMode ||
+          presentationRole === "audience" ||
+          presentationRole === "presenter" ||
+          !companionEditorInstance ||
+          slideOverviewInstance?.isOpen?.() ||
+          hasBlockingOverlay()
+        ) {
+          return;
+        }
+
+        companionEditorInstance.toggle();
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+
       if (event.key.toLowerCase() === "o") {
         if (
           isExportMode ||
@@ -1374,19 +1555,7 @@ function bindGlobalEscapeAndOverviewShortcuts() {
           return;
         }
 
-        if (
-          !slideOverviewInstance.isOpen() &&
-          (revealInstance?.isPaused?.() ||
-            document
-              .getElementById("layout-audit-overlay")
-              ?.classList.contains("visible") ||
-            document
-              .getElementById("shortcuts-overlay")
-              ?.classList.contains("visible") ||
-            document
-              .getElementById("settings-panel")
-              ?.classList.contains("visible"))
-        ) {
+        if (!slideOverviewInstance.isOpen() && hasBlockingOverlay()) {
           return;
         }
 
@@ -1725,6 +1894,8 @@ function markExportReady(reveal, built) {
 }
 
 function getInitialSlideElement(root) {
+  const present = root.querySelector("section.present");
+  if (present) return present;
   const hash = window.location.hash.replace(/^#\/?/, "");
   if (!hash) {
     return root.querySelector("section");
@@ -1746,6 +1917,7 @@ function createShortcutsHelp() {
 
   const shortcuts = [
     { key: ",", description: "Open presentation settings" },
+    { key: "E", description: "Toggle companion editor" },
     { key: "P", description: "Toggle presentation mode" },
     {
       key: "S",
@@ -1884,6 +2056,7 @@ function createSettingsControls(auditControls) {
       </div>
       <div class="settings-section">
         <p class="settings-section-title">Presenter Tools</p>
+        <button type="button" data-settings-action="editor">Open Companion Editor (E)</button>
         <button type="button" data-settings-action="presenter">Open Presenter View</button>
         <button type="button" data-settings-action="audience">Open Audience Screen</button>
         <button type="button" data-settings-action="shortcuts">Keyboard Shortcuts</button>
@@ -1925,6 +2098,13 @@ function createSettingsControls(auditControls) {
     .querySelector("#settings-warnings-toggle")
     .addEventListener("change", (event) => {
       applyWarningsVisibility(event.target.checked, auditControls);
+    });
+
+  panel
+    .querySelector('[data-settings-action="editor"]')
+    ?.addEventListener("click", () => {
+      closeSettings();
+      companionEditorInstance?.open?.();
     });
 
   panel
@@ -2024,6 +2204,9 @@ function applyPresentationMode(enabled, auditControls, options = {}) {
 
   if (enabled && auditControls?.overlay) {
     auditControls.overlay.classList.remove("visible");
+  }
+  if (enabled && companionEditorInstance?.isOpen?.()) {
+    companionEditorInstance.close();
   }
 
   publishPresentationState();

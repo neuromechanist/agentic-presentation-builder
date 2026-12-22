@@ -47,7 +47,9 @@ body.export-mode #shortcuts-overlay,
 body.export-mode #slide-overview-overlay,
 body.export-mode .layout-audit-controls,
 body.export-mode .presentation-settings,
-body.export-mode #unresolved-assets-banner {
+body.export-mode #unresolved-assets-banner,
+body.export-mode #editor-btn,
+body.export-mode #companion-editor-drawer {
   display: none !important;
 }
 
@@ -1430,6 +1432,57 @@ body[data-overview-open="true"] #layout-audit-btn {
   border-color: #0f172a;
 }
 
+#editor-btn {
+  position: fixed;
+  top: 16px;
+  right: 146px;
+  z-index: 100;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  background: rgba(255, 255, 255, 0.92);
+  color: #0f172a;
+  border-radius: 999px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  backdrop-filter: blur(6px);
+  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.12);
+  transition:
+    background 0.2s ease,
+    color 0.2s ease,
+    border-color 0.2s ease,
+    right 0.2s ease;
+}
+
+#editor-btn.active {
+  background: #2563eb;
+  color: white;
+  border-color: #2563eb;
+}
+
+body.editor-open .reveal {
+  width: calc(100% - 460px);
+}
+
+body.editor-open #shortcuts-btn {
+  right: 476px;
+}
+
+body.editor-open #settings-btn,
+body.editor-open #settings-panel {
+  right: 520px;
+}
+
+body.editor-open #editor-btn {
+  right: 606px;
+}
+
+@media (max-width: 900px) {
+  body.editor-open .reveal {
+    width: 100%;
+  }
+}
+
 #settings-panel {
   position: fixed;
   top: 56px;
@@ -1679,7 +1732,9 @@ body[data-overview-open="true"] #layout-audit-btn {
 }
 
 body.presentation-mode #layout-audit-btn,
-body.presentation-mode #layout-audit-overlay {
+body.presentation-mode #layout-audit-overlay,
+body.presentation-mode #editor-btn,
+body.presentation-mode #companion-editor-drawer {
   display: none !important;
 }
 
@@ -1699,7 +1754,9 @@ body.audience-screen #layout-audit-btn,
 body.audience-screen #layout-audit-overlay,
 body.audience-screen #shortcuts-overlay,
 body.audience-screen #slide-overview-overlay,
-body.audience-screen #unresolved-assets-banner {
+body.audience-screen #unresolved-assets-banner,
+body.audience-screen #editor-btn,
+body.audience-screen #companion-editor-drawer {
   display: none !important;
 }
 
@@ -2040,6 +2097,7 @@ body.presenter-screen .reveal {
 @media (prefers-reduced-motion: reduce) {
   #shortcuts-btn,
   #settings-btn,
+  #editor-btn,
   #settings-panel,
   #shortcuts-overlay,
   #layout-audit-overlay,
@@ -2065,7 +2123,9 @@ body.presenter-screen .reveal {
   #settings-panel,
   #layout-audit-btn,
   #layout-audit-overlay,
-  #unresolved-assets-banner {
+  #unresolved-assets-banner,
+  #editor-btn,
+  #companion-editor-drawer {
     display: none !important;
   }
 }
