@@ -8,6 +8,9 @@ import { markdownToHtml } from "../utils/markdown.js";
 import { startLocalPresentationServer } from "../utils/local-presentation-server.js";
 import { resolveChromeExecutablePath } from "../utils/chrome.js";
 import { exportNativePptx } from "./pptx-native.js";
+import { exportPresentationToHtml } from "./html-standalone.js";
+
+export { exportPresentationToHtml };
 
 export async function exportPresentation(options) {
   switch (options.format) {
@@ -15,6 +18,8 @@ export async function exportPresentation(options) {
       return exportPresentationToPdf(options);
     case "pptx":
       return exportPresentationToPptx(options);
+    case "html":
+      return exportPresentationToHtml(options);
     default:
       throw new Error(`Unsupported export format: ${options.format}`);
   }

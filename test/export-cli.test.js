@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  formatExportCliUsage,
   inferExportFormat,
   parseExportCliArgs,
   resolveDefaultOutputPath,
@@ -27,7 +28,36 @@ test("parseExportCliArgs derives format from explicit output extension", () => {
 test("inferExportFormat only accepts supported extensions", () => {
   assert.equal(inferExportFormat("/tmp/deck.pdf"), "pdf");
   assert.equal(inferExportFormat("/tmp/deck.pptx"), "pptx");
+  assert.equal(inferExportFormat("/tmp/deck.html"), "html");
   assert.equal(inferExportFormat("/tmp/deck.odp"), null);
+});
+
+test("parseExportCliArgs accepts --format html and defaults output to .html", () => {
+  const args = parseExportCliArgs([
+    "examples/hello-world.json",
+    "--format",
+    "html",
+  ]);
+
+  assert.equal(args.format, "html");
+  assert.match(args.outputPath, /hello-world\.html$/);
+});
+
+test("parseExportCliArgs infers html format from --output deck.html", () => {
+  const args = parseExportCliArgs([
+    "examples/hello-world.json",
+    "--output",
+    "dist/deck.html",
+  ]);
+
+  assert.equal(args.format, "html");
+  assert.match(args.outputPath, /dist\/deck\.html$/);
+});
+
+test("formatExportCliUsage documents html format", () => {
+  const usage = formatExportCliUsage();
+  assert.match(usage, /--format pdf\|pptx\|html/);
+  assert.match(usage, /--format html/);
 });
 
 test("resolveDefaultOutputPath keeps the deck next to the source json", () => {

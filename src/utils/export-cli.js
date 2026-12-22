@@ -1,6 +1,6 @@
 import { basename, dirname, extname, join, resolve } from "node:path";
 
-const SUPPORTED_EXPORT_FORMATS = new Set(["pdf", "pptx"]);
+const SUPPORTED_EXPORT_FORMATS = new Set(["pdf", "pptx", "html"]);
 
 const SUPPORTED_PPTX_MODES = new Set(["native", "image"]);
 
@@ -157,12 +157,14 @@ export function parseExportCliArgs(argv) {
 
 export function formatExportCliUsage() {
   return [
-    "Usage: npm run export -- <path-to-json> [--format pdf|pptx] [--output <path>] [--pptx-mode native|image]",
+    "Usage: npm run export -- <path-to-json> [--format pdf|pptx|html] [--output <path>] [--pptx-mode native|image]",
     "",
     "Examples:",
     "  npm run export -- examples/hello-world.json",
     "  npm run export -- examples/hello-world.json --format pptx",
     "  npm run export -- examples/hello-world.json --format pptx --pptx-mode image",
+    "  npm run export -- examples/hello-world.json --format html",
+    "  npm run export -- examples/hello-world.json --output dist/hello-world.html",
     "  npm run export -- examples/hello-world.json --output dist/hello-world.pdf",
     "  npm run export -- examples/hello-world.json --format pdf --chrome-path /Applications/Google\\ Chrome.app/Contents/MacOS/Google\\ Chrome",
   ].join("\n");
