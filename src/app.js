@@ -149,7 +149,7 @@ async function loadAndRenderPresentation(
           : controls.slideNumbers
             ? "c/t"
             : false,
-      showNotes: isExportMode ? false : controls.showNotes,
+      showNotes: false,
       width: built.dimensions.width,
       height: built.dimensions.height,
       margin: 0.04,
@@ -159,6 +159,8 @@ async function loadAndRenderPresentation(
       fragments: !isExportMode,
       pdfSeparateFragments: false,
     });
+    // Override URL query parameters (e.g. ?showNotes=true) that Reveal merges after initOptions.
+    Reveal.configure({ showNotes: false });
     revealInstance = Reveal;
     window.Reveal = Reveal;
 

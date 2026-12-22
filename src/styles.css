@@ -285,6 +285,12 @@ body.export-mode .presentation-settings {
   overflow: hidden;
 }
 
+/* Keep speaker notes hidden on public/audience views; !important overrides Reveal's .reveal.show-notes .speaker-notes rule. */
+.reveal aside.notes,
+.reveal .speaker-notes {
+  display: none !important;
+}
+
 .slide-shell {
   display: flex;
   flex-direction: column;

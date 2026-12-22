@@ -13,7 +13,7 @@ The source of truth is `schema/presentation.schema.json` in the repository root.
 | `aspectRatio` | `string` | `16:9` or `4:3` |
 | `controls.slideNumbers` | `boolean` | Slide number visibility |
 | `controls.progress` | `boolean` | Progress bar visibility |
-| `controls.showNotes` | `boolean` | Enables speaker notes support |
+| `controls.showNotes` | `boolean` | Legacy option retained for backward compatibility; in the browser, speaker notes are displayed only in Presenter View (URL-backed decks via `S` / `?role=presenter`) and not on public/audience screens |
 | `customTheme.colors.*` | `string` | Hex colors only |
 | `customTheme.fonts.*` | `string` | CSS font-family values |
 
@@ -26,7 +26,7 @@ The source of truth is `schema/presentation.schema.json` in the repository root.
 | `layout` | `string` | `single-column`, `two-column`, `title`, `blank` |
 | `background` | `string` | Hex color or image path |
 | `transition` | `string` | `slide`, `fade`, `convex`, `concave`, `zoom` |
-| `speakerNotes` | `string` | Presenter notes |
+| `speakerNotes` | `string` | Presenter notes (displayed in Presenter View; still present in deck JSON, page source, and PPTX exports) |
 | `elements` | `array` | Slide content |
 
 ## Shared element fields

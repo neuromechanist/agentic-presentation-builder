@@ -21,7 +21,11 @@ The `Settings` button controls:
 
 ## Presenter notes
 
-Use `speakerNotes` on each slide. In the browser:
+Use `speakerNotes` on each slide. In the browser, speaker notes are displayed only in Presenter View (for URL-backed decks via `S` or `?role=presenter`) and are not rendered on the main presentation viewport or audience screen, even when `metadata.controls.showNotes` is set to `true` (a legacy option retained only for backward compatibility).
+
+Speaker notes are hidden on public views, not access-controlled: they remain in the deck JSON, page source, and PPTX exports. Remove `speakerNotes` before sharing a deck publicly if the content is sensitive.
+
+In the browser:
 
 - press `S` to open the presenter view
 - or use `Settings` -> `Open Presenter View`
