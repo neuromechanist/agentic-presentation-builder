@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -920,6 +920,366 @@ test("Companion Editor hot-reload on .apb image-demo.json preserves loaded image
   } finally {
     await page?.close().catch(() => {});
     await browser?.close().catch(() => {});
+    await serverInfo?.server?.httpServer?.closeAllConnections?.();
+    await serverInfo?.server?.close().catch(() => {});
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Companion Editor preserves canonical asset paths and bundles .apb for present-served examples/image-demo.json", async (t) => {
+  if (!chromeExecutablePath) {
+    t.skip("Chrome executable not available in this environment");
+    return;
+  }
+
+  const tempDir = mkdtempSync(join(tmpdir(), "apb-editor-present-seam-"));
+  const browser = await puppeteer.launch({
+    executablePath: chromeExecutablePath,
+    headless: true,
+    args: ["--no-sandbox", "--disable-setuid-sandbox"],
+  });
+
+  let session;
+  try {
+    session = await openPresentationPage(browser, "examples/image-demo.json");
+    const { page, pageErrors, serverInfo } = session;
+
+    const cdp = await page.createCDPSession();
+    await cdp.send("Page.setDownloadBehavior", {
+      behavior: "allow",
+      downloadPath: tempDir,
+    });
+
+    // Verify canonical endpoint exposes unrewritten JSON and raw->served asset map
+    const canonicalUrl = new URL(
+      "/__agentic__/canonical-presentation.json",
+      serverInfo.presentationUrl,
+    ).toString();
+    const canonicalRes = await fetch(canonicalUrl, {
+      headers: { connection: "close" },
+    });
+    assert.equal(canonicalRes.status, 200);
+    const canonicalPayload = await canonicalRes.json();
+    assert.equal(
+      JSON.stringify(canonicalPayload.presentationData).includes("/__agentic__/"),
+      false,
+    );
+    assert.match(
+      canonicalPayload.assetUrlByPath["/examples/assets/sample-1.jpg"],
+      /^\/__agentic__\/asset\/asset-\d+\/sample-1\.jpg$/,
+    );
+
+    // Open Companion Editor via 'E' and edit slide 1 text
+    await page.keyboard.press("e");
+    await page.waitForFunction(() => {
+      const drawer = document.getElementById("companion-editor-drawer");
+      return (
+        window.__presentationEditor.isOpen() &&
+        drawer &&
+        drawer.getBoundingClientRect().right <= window.innerWidth + 1
+      );
+    });
+
+    await page.evaluate(() => {
+      const contentArea = document.querySelector(
+        '#companion-editor-drawer [data-element-index="0"][data-element-field="content"]',
+      );
+      contentArea.value = "# Image Demo Edited Live";
+      contentArea.dispatchEvent(new Event("input", { bubbles: true }));
+      contentArea.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".reveal .slides > section.present h1")
+          ?.textContent === "Image Demo Edited Live",
+    );
+
+    // Navigate to slide 2 (single-centered-image) and verify live image still renders after hot-reload
+    await page.evaluate(() => window.Reveal.slide(1, 0, -1));
+    await page.waitForFunction(() => {
+      const img = document.querySelector(
+        ".reveal .slides > section.present .image-element img",
+      );
+      return Boolean(img && img.complete && img.naturalWidth > 0);
+    });
+
+    const verification = await page.evaluate(async () => {
+      const img = document.querySelector(
+        ".reveal .slides > section.present .image-element img",
+      );
+      const store = window.__presentationEditor.getStore();
+      const jsonString = store.exportJsonString();
+      const archiveResult = await store.exportArchiveBuffer();
+      return {
+        liveImgSrc: img.getAttribute("src"),
+        naturalWidth: img.naturalWidth,
+        jsonString,
+        assetCount: archiveResult.assetCount,
+        missingAssets: archiveResult.missingAssets,
+        archiveBytes: Array.from(archiveResult.buffer),
+      };
+    });
+
+    assert.ok(verification.naturalWidth > 0);
+    assert.match(
+      verification.liveImgSrc,
+      /^\/__agentic__\/asset\/asset-\d+\/sample-1\.jpg$/,
+    );
+    assert.equal(
+      verification.jsonString.includes("/__agentic__/"),
+      false,
+      "Exported canonical JSON must contain zero /__agentic__/ paths",
+    );
+    assert.equal(
+      verification.jsonString.includes("/examples/assets/sample-1.jpg"),
+      true,
+      "Exported canonical JSON must preserve /examples/assets/sample-1.jpg",
+    );
+    const parsedJson = JSON.parse(verification.jsonString);
+    assert.equal(validatePresentation(parsedJson).valid, true);
+    assert.equal(
+      parsedJson.presentation.slides[0].elements[0].content,
+      "# Image Demo Edited Live",
+    );
+
+    assert.equal(verification.assetCount, 3);
+    assert.deepEqual(verification.missingAssets, []);
+
+    const zipBytes = Uint8Array.from(verification.archiveBytes);
+    assert.ok(zipBytes.byteLength > 0);
+    const zip = await JSZip.loadAsync(zipBytes);
+    const zipPresentationText = await zip
+      .file("presentation.json")
+      .async("string");
+    assert.equal(
+      zipPresentationText.includes("/__agentic__/"),
+      false,
+      "Bundled presentation.json inside .apb must contain zero /__agentic__/ paths",
+    );
+    assert.equal(
+      zipPresentationText.includes("# Image Demo Edited Live"),
+      true,
+    );
+    assert.equal(validatePresentation(JSON.parse(zipPresentationText)).valid, true);
+    const zipManifest = JSON.parse(await zip.file("manifest.json").async("string"));
+    assert.equal(zipManifest.assets.length, 3);
+    for (const assetPath of zipManifest.assets) {
+      const entry = zip.file(assetPath);
+      assert.ok(entry, `Expected asset entry ${assetPath} in .apb ZIP`);
+      const data = await entry.async("uint8array");
+      assert.ok(data.byteLength > 0, `Expected non-empty bytes for ${assetPath}`);
+    }
+
+    // Exercise the Download .apb button flow and verify clean completion (no missing-assets warning, marked saved)
+    await page.click(
+      '#companion-editor-drawer [data-editor-action="download-apb"]',
+    );
+    await page.waitForFunction(
+      () => window.__presentationEditor.getStore().getState().dirty === false,
+      { timeout: 10000 },
+    );
+    const noticeState = await page.evaluate(() => {
+      const notice = document.querySelector(
+        "#companion-editor-drawer [data-editor-notice]",
+      );
+      return { hidden: notice.hidden, text: notice.textContent };
+    });
+    assert.equal(noticeState.hidden, true);
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await session?.cleanup();
+    await browser.close();
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test("Companion Editor preserves relative ./assets, branding logo, and slide background paths on present-served deck", async (t) => {
+  if (!chromeExecutablePath) {
+    t.skip("Chrome executable not available in this environment");
+    return;
+  }
+
+  const tempDir = mkdtempSync(join(tmpdir(), "apb-editor-present-relative-"));
+  const assetsDir = join(tempDir, "assets");
+  mkdirSync(assetsDir, { recursive: true });
+  copyFileSync(
+    resolve(REPO_ROOT, "examples/assets/sample-1.jpg"),
+    join(assetsDir, "photo.jpg"),
+  );
+  copyFileSync(
+    resolve(REPO_ROOT, "examples/assets/sample-2.jpg"),
+    join(assetsDir, "logo.jpg"),
+  );
+  copyFileSync(
+    resolve(REPO_ROOT, "examples/assets/sample-3.jpg"),
+    join(assetsDir, "bg.jpg"),
+  );
+
+  const deckPath = join(tempDir, "deck.json");
+  writeFileSync(
+    deckPath,
+    JSON.stringify(
+      {
+        presentation: {
+          metadata: {
+            title: "Relative Assets Deck",
+            theme: "default",
+            branding: {
+              logo: {
+                src: "./assets/logo.jpg",
+                alt: "Brand Logo",
+              },
+            },
+          },
+          slides: [
+            {
+              id: "slide-1",
+              layout: "single-column",
+              background: "./assets/bg.jpg",
+              elements: [
+                {
+                  type: "text",
+                  content: "# Original Heading",
+                  position: { area: "header" },
+                },
+                {
+                  type: "image",
+                  src: "./assets/photo.jpg",
+                  alt: "Relative photo",
+                  width: "60%",
+                  position: { area: "content" },
+                },
+              ],
+            },
+          ],
+        },
+      },
+      null,
+      2,
+    ),
+  );
+
+  let serverInfo;
+  let browser;
+  let page;
+  try {
+    serverInfo = await startLocalPresentationServer({
+      host: "127.0.0.1",
+      open: false,
+      port: 0,
+      presentationPath: deckPath,
+    });
+
+    browser = await puppeteer.launch({
+      executablePath: chromeExecutablePath,
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox"],
+    });
+
+    page = await browser.newPage();
+    const pageErrors = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.setViewport({ width: 1440, height: 900, deviceScaleFactor: 1 });
+
+    await page.goto(serverInfo.presentationUrl, {
+      waitUntil: "networkidle0",
+      timeout: 30000,
+    });
+    await page.waitForFunction(
+      () =>
+        Boolean(window.Reveal?.isReady?.()) &&
+        Boolean(window.__presentationEditor),
+      { timeout: 15000 },
+    );
+
+    await page.keyboard.press("e");
+    await page.waitForFunction(() => window.__presentationEditor.isOpen());
+
+    await page.evaluate(() => {
+      const contentArea = document.querySelector(
+        '#companion-editor-drawer [data-element-index="0"][data-element-field="content"]',
+      );
+      contentArea.value = "# Edited Relative Deck";
+      contentArea.dispatchEvent(new Event("input", { bubbles: true }));
+      contentArea.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".reveal .slides > section.present h1")
+          ?.textContent === "Edited Relative Deck",
+    );
+
+    await page.waitForFunction(() => {
+      const img = document.querySelector(
+        ".reveal .slides > section.present .image-element img",
+      );
+      const logo = document.querySelector(".reveal .slides > section.present .slide-brand img");
+      return Boolean(
+        img &&
+          img.complete &&
+          img.naturalWidth > 0 &&
+          logo &&
+          logo.complete &&
+          logo.naturalWidth > 0,
+      );
+    });
+
+    const result = await page.evaluate(async () => {
+      const store = window.__presentationEditor.getStore();
+      const jsonString = store.exportJsonString();
+      const archiveResult = await store.exportArchiveBuffer();
+      const img = document.querySelector(
+        ".reveal .slides > section.present .image-element img",
+      );
+      const logo = document.querySelector(".reveal .slides > section.present .slide-brand img");
+      const section = document.querySelector(
+        ".reveal .slides > section.present",
+      );
+      return {
+        jsonString,
+        imgNaturalWidth: img.naturalWidth,
+        logoNaturalWidth: logo.naturalWidth,
+        renderedBgAttr:
+          section.getAttribute("data-background") ||
+          section.getAttribute("data-background-image") ||
+          "",
+        assetCount: archiveResult.assetCount,
+        missingAssets: archiveResult.missingAssets,
+        archiveBytes: Array.from(archiveResult.buffer),
+      };
+    });
+
+    assert.ok(result.imgNaturalWidth > 0);
+    assert.ok(result.logoNaturalWidth > 0);
+    assert.match(result.renderedBgAttr, /^\/__agentic__\/asset\/asset-\d+\/bg\.jpg$/);
+    assert.equal(result.jsonString.includes("/__agentic__/"), false);
+    assert.equal(result.jsonString.includes("./assets/photo.jpg"), true);
+    assert.equal(result.jsonString.includes("./assets/logo.jpg"), true);
+    assert.equal(result.jsonString.includes("./assets/bg.jpg"), true);
+    assert.equal(result.assetCount, 3);
+    assert.deepEqual(result.missingAssets, []);
+
+    const zip = await JSZip.loadAsync(Uint8Array.from(result.archiveBytes));
+    const zipPresentationText = await zip
+      .file("presentation.json")
+      .async("string");
+    assert.equal(zipPresentationText.includes("/__agentic__/"), false);
+    const zipManifest = JSON.parse(
+      await zip.file("manifest.json").async("string"),
+    );
+    assert.equal(zipManifest.assets.length, 3);
+    for (const assetPath of zipManifest.assets) {
+      const data = await zip.file(assetPath).async("uint8array");
+      assert.ok(data.byteLength > 0);
+    }
+
+    assert.deepEqual(pageErrors, []);
+  } finally {
+    await page?.close().catch(() => {});
+    await browser?.close().catch(() => {});
+    await serverInfo?.server?.httpServer?.closeAllConnections?.();
     await serverInfo?.server?.close().catch(() => {});
     rmSync(tempDir, { recursive: true, force: true });
   }

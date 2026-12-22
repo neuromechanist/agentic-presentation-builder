@@ -68,8 +68,13 @@ const CSS_IMAGE_FUNCTION_PATTERN = /^(?:url|image-set|-webkit-image-set)\s*\(/i;
 let launcherPreservedState = { activeTab: "package", pastedText: "" };
 let launcherWindowDragGuardsBound = false;
 let activeImportToken = 0;
+const PRESENT_SERVER_PRESENTATION_ROUTE = "/__agentic__/presentation.json";
+const PRESENT_SERVER_CANONICAL_ROUTE =
+  "/__agentic__/canonical-presentation.json";
 let canonicalPresentationData = null;
 let importedAssetContext = null;
+let servedAssetUrlByPath = new Map();
+let servedAssetBlobCache = new Map();
 let latestUnresolvedAssets = [];
 window.__presentationValidation = null;
 window.__presentationAudit = null;
@@ -140,9 +145,24 @@ async function loadAndRenderPresentation(
       }
     } else {
       const rawPresentationData = await loadPresentationFromUrl(presentationPath);
-      canonicalPresentationData = structuredClone(rawPresentationData);
+      servedAssetUrlByPath = new Map();
+      servedAssetBlobCache = new Map();
       importedAssetContext = null;
       latestUnresolvedAssets = [];
+
+      const canonicalPayload =
+        await loadCanonicalPresentationIfServed(presentationPath);
+      if (canonicalPayload?.presentationData) {
+        canonicalPresentationData = structuredClone(
+          canonicalPayload.presentationData,
+        );
+        servedAssetUrlByPath = new Map(
+          Object.entries(canonicalPayload.assetUrlByPath || {}),
+        );
+      } else {
+        canonicalPresentationData = structuredClone(rawPresentationData);
+      }
+
       resolvedPresentationData = rewriteRemotePresentationAssetPaths(
         rawPresentationData,
         presentationPath,
@@ -297,6 +317,147 @@ async function loadPresentationFromUrl(path) {
   return response.json();
 }
 
+function isServedLocalPresentationPath(deckPath) {
+  if (typeof deckPath !== "string" || deckPath.trim().length === 0) {
+    return false;
+  }
+
+  try {
+    const resolvedUrl = new URL(deckPath, window.location.href);
+    return resolvedUrl.pathname === PRESENT_SERVER_PRESENTATION_ROUTE;
+  } catch {
+    return deckPath === PRESENT_SERVER_PRESENTATION_ROUTE;
+  }
+}
+
+async function loadCanonicalPresentationIfServed(deckPath) {
+  if (!isServedLocalPresentationPath(deckPath)) {
+    return null;
+  }
+
+  try {
+    const canonicalUrl = new URL(
+      PRESENT_SERVER_CANONICAL_ROUTE,
+      new URL(deckPath, window.location.href),
+    );
+    const response = await fetch(canonicalUrl.href);
+    if (!response.ok) {
+      return null;
+    }
+
+    const payload = await response.json();
+    if (!payload || typeof payload !== "object" || !payload.presentationData) {
+      return null;
+    }
+
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+function rewriteServedPresentationAssetPaths(presentationData, assetUrlMap) {
+  const clonedPresentation = structuredClone(presentationData);
+  const mapAsset = (value) => {
+    if (typeof value !== "string" || value.length === 0) {
+      return value;
+    }
+    return assetUrlMap.get(value) ?? value;
+  };
+
+  const brandingLogo =
+    clonedPresentation.presentation?.metadata?.branding?.logo;
+  if (brandingLogo?.src) {
+    brandingLogo.src = mapAsset(brandingLogo.src);
+  }
+
+  for (const slide of clonedPresentation.presentation?.slides || []) {
+    if (slide.background) {
+      slide.background = mapAsset(slide.background);
+    }
+
+    for (const element of slide.elements || []) {
+      if (element.type === "image" && element.src) {
+        element.src = mapAsset(element.src);
+      }
+    }
+  }
+
+  return clonedPresentation;
+}
+
+function collectCanonicalAssetPaths(deck) {
+  const paths = new Set();
+  const brandingLogo = deck?.presentation?.metadata?.branding?.logo;
+  if (typeof brandingLogo?.src === "string" && brandingLogo.src.length > 0) {
+    paths.add(brandingLogo.src);
+  }
+
+  for (const slide of deck?.presentation?.slides || []) {
+    if (typeof slide?.background === "string" && slide.background.length > 0) {
+      paths.add(slide.background);
+    }
+
+    for (const element of slide?.elements || []) {
+      if (
+        element?.type === "image" &&
+        typeof element.src === "string" &&
+        element.src.length > 0
+      ) {
+        paths.add(element.src);
+      }
+    }
+  }
+
+  return Array.from(paths);
+}
+
+async function resolveServedArchiveFiles(deck) {
+  const filesByPath = new Map();
+  if (servedAssetUrlByPath.size === 0 || !deck) {
+    return filesByPath;
+  }
+
+  const rawPaths = collectCanonicalAssetPaths(deck);
+  const urlToRawPaths = new Map();
+
+  for (const rawPath of rawPaths) {
+    const servedUrl = servedAssetUrlByPath.get(rawPath);
+    if (!servedUrl) {
+      continue;
+    }
+    const existing = urlToRawPaths.get(servedUrl);
+    if (existing) {
+      existing.push(rawPath);
+    } else {
+      urlToRawPaths.set(servedUrl, [rawPath]);
+    }
+  }
+
+  await Promise.all(
+    Array.from(urlToRawPaths.entries()).map(async ([servedUrl, paths]) => {
+      let blob = servedAssetBlobCache.get(servedUrl);
+      if (!blob) {
+        try {
+          const response = await fetch(servedUrl);
+          if (!response.ok) {
+            return;
+          }
+          blob = await response.blob();
+          servedAssetBlobCache.set(servedUrl, blob);
+        } catch {
+          return;
+        }
+      }
+      for (const rawPath of paths) {
+        filesByPath.set(rawPath, blob);
+      }
+    }),
+  );
+
+  return filesByPath;
+}
+
 function rewriteRemotePresentationAssetPaths(presentationData, deckPath) {
   const clonedPresentation = structuredClone(presentationData);
   const deckUrl = new URL(deckPath, window.location.href);
@@ -442,6 +603,8 @@ function renderLocalDeckLauncher(errorMessage = "") {
   presentationPath = null;
   canonicalPresentationData = null;
   importedAssetContext = null;
+  servedAssetUrlByPath = new Map();
+  servedAssetBlobCache = new Map();
   latestUnresolvedAssets = [];
   publishPresentationSource();
   renderUnresolvedAssetsBanner([]);
@@ -1017,6 +1180,8 @@ async function presentFromJsonText(text, sourcePath, parseErrorPrefix) {
   }
   canonicalPresentationData = structuredClone(data);
   importedAssetContext = null;
+  servedAssetUrlByPath = new Map();
+  servedAssetBlobCache = new Map();
   latestUnresolvedAssets = [];
   presentationPath = sourcePath;
   presentationSourceKind = "paste";
@@ -1139,6 +1304,8 @@ async function loadImportedPresentation(
 
     canonicalPresentationData = canonicalCopy;
     importedAssetContext = { filesByPath, jsonRelativePath };
+    servedAssetUrlByPath = new Map();
+    servedAssetBlobCache = new Map();
     latestUnresolvedAssets = rewrittenPresentation.unresolvedAssets;
     presentationPath = `local:${jsonRelativePath}`;
     presentationSourceKind = "local";
@@ -1162,6 +1329,8 @@ async function loadImportedPresentation(
     }
     canonicalPresentationData = null;
     importedAssetContext = null;
+    servedAssetUrlByPath = new Map();
+    servedAssetBlobCache = new Map();
     latestUnresolvedAssets = [];
     revokeLocalDeckObjectUrls();
     renderLocalDeckLauncher(error.message);
@@ -1276,9 +1445,27 @@ function setupCompanionEditor(reveal) {
   if (!canonicalPresentationData) return;
 
   try {
-    const store = createDeckEditorStore(canonicalPresentationData, {
+    const baseStore = createDeckEditorStore(canonicalPresentationData, {
       assetContext: importedAssetContext,
     });
+    const store =
+      !importedAssetContext && servedAssetUrlByPath.size > 0
+        ? {
+            ...baseStore,
+            async exportArchiveBuffer(options = {}) {
+              if (options.filesByPath) {
+                return baseStore.exportArchiveBuffer(options);
+              }
+              const filesByPath = await resolveServedArchiveFiles(
+                baseStore.getState().canonicalDeck,
+              );
+              return baseStore.exportArchiveBuffer({
+                ...options,
+                filesByPath,
+              });
+            },
+          }
+        : baseStore;
     companionEditorInstance = createCompanionEditor({
       store,
       reveal,
@@ -1321,6 +1508,15 @@ async function hotReloadPresentation(nextCanonicalDeck, { targetSlideIndex = nul
     resolved = rewritten.presentationData;
     latestUnresolvedAssets = rewritten.unresolvedAssets;
     renderUnresolvedAssetsBanner(latestUnresolvedAssets);
+  } else if (servedAssetUrlByPath.size > 0) {
+    const servedRewritten = rewriteServedPresentationAssetPaths(
+      nextCanonicalDeck,
+      servedAssetUrlByPath,
+    );
+    resolved =
+      presentationSourceKind === "remote" && presentationPath
+        ? rewriteRemotePresentationAssetPaths(servedRewritten, presentationPath)
+        : servedRewritten;
   } else if (presentationSourceKind === "remote" && presentationPath) {
     resolved = rewriteRemotePresentationAssetPaths(nextCanonicalDeck, presentationPath);
   } else {
